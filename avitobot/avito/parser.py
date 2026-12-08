@@ -34,12 +34,14 @@ class Listing:
     has_delivery: bool = False
     params: dict[str, str] = field(default_factory=dict)
     is_full: bool = False          # данные со страницы объявления (а не из выдачи)
+    site: str = "avito"            # avito | drom
+    specs: str = ""                # «2.5 л, бензин, АКПП, 4WD, 85 тыс. км» — характеристики из карточки
 
     @property
     def text_blob(self) -> str:
         """Весь текст объявления — для анализа."""
         params = " ".join(f"{k}: {v}" for k, v in self.params.items())
-        return f"{self.title}\n{self.description}\n{params}"
+        return f"{self.title}\n{self.specs}\n{self.description}\n{params}"
 
 
 class BlockedError(Exception):

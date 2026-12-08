@@ -11,15 +11,15 @@ from aiogram.filters import Command
 from aiogram.types import CallbackQuery, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from ... import sites
 from ...analysis.price import compute_stats
 from ...analysis.questions import build_questions
 from ...analysis.text import analyze
 from ...avito.parser import BlockedError, Listing
-from ...avito.urls import extract_item_id, find_avito_url, is_item_url, is_search_url, normalize_item_url
-from ...config import Settings
 from ...db import repo
 from ...db.models import Item, Search, User
 from ...monitor.service import Monitor
+from ...runtime import Runtime
 from ..callbacks import QCB, FavCB, ItemCB
 from ..cards import (
     QUICK_TEXT,
@@ -231,13 +231,14 @@ async def cb_fav_del(cb: CallbackQuery, callback_data: FavCB, user: User) -> Non
 
 @router.message(F.text == BTN_LINK)
 async def btn_link(message: Message) -> None:
-    await message.answer("🔗 Пришлите ссылку на объявление Авито — разберу его: что продавец не указал, "
+    await message.answer("🔗 Пришлите ссылку на объявление Авито или Дрома — разберу его: что продавец не указал, "
                          "есть ли тревожные признаки, как цена относительно рынка, и подготовлю вопросы продавцу.\n\n"
-                         "<i>Можно просто переслать сообщение со ссылкой или «Поделиться» из приложения Авито.</i>")
+                         "<i>Можно просто переслать сообщение со ссылкой или «Поделиться» из приложения.</i>")
 
 
 async def analyze_link(message: Message, user: User, url: str, monitor: Monitor) -> None:
-    url = normalize_item_url(url)
+    site = sites.site_of(url) or "avito"
+    url = sites.normalize_item(site, url)
     wait = await message.answer("⏳ Открываю объявление и разбираю…")
     warn = ""
     listing: Listing | None = None
@@ -251,9 +252,13 @@ async def analyze_link(message: Message, user: User, url: str, monitor: Monitor)
         log.info("Ошибка загрузки %s: %s", url, exc)
         warn = "Не удалось открыть объявление, поэтому разбор только по ссылке."
     if listing is None or not listing.item_id:
-        item_id = extract_item_id(url) or "0"
-        title = url.rstrip("/").split("/")[-1].rsplit("_", 1)[0].replace("_", " ").capitalize() or "Объявление"
-        listing = Listing(item_id=item_id, title=title, url=url)
+        item_id = sites.item_id(site, url) or "0"
+        if site == "drom":
+            segs = [x for x in url.split("/") if x][-3:-1]
+            title = " ".join(x.replace("_", " ").title() for x in segs) or "Автомобиль"
+        else:
+            title = url.rstrip("/").split("/")[-1].rsplit("_", 1)[0].replace("_", " ").capitalize() or "Объявление"
+        listing = Listing(item_id=item_id, title=title, url=url, site=site)
     item = await repo.upsert_link_item(user.id, listing)
     search = await repo.links_search(user.id)
     listing, analysis, stats, prepared, mask = await _context(item, search, user)
@@ -273,19 +278,21 @@ async def analyze_link(message: Message, user: User, url: str, monitor: Monitor)
 
 @router.message(F.text & ~F.text.in_(MENU_BUTTONS) & ~F.text.startswith("/"))
 @router.message(F.caption)
-async def any_text(message: Message, user: User, settings: Settings, monitor: Monitor) -> None:
-    """Любой текст: если в нём ссылка Авито — понимаем, что с ней делать."""
+async def any_text(message: Message, user: User, rt: Runtime, monitor: Monitor) -> None:
+    """Любой текст: если в нём ссылка Авито/Дрома — понимаем, что с ней делать."""
     text = message.text or message.caption or ""
-    url = find_avito_url(text)
+    url = sites.find_url(text)
     if not url:
-        await message.answer("Пришлите ссылку на Авито: на <b>выдачу</b> — добавлю поиск, "
+        await message.answer("Не понял 🙂 Чтобы следить за объявлениями — «➕ Новое отслеживание».\n"
+                             "Или пришлите ссылку с Авито/Дрома: на <b>выдачу</b> — добавлю отслеживание, "
                              "на <b>объявление</b> — разберу его и подготовлю вопросы продавцу.",
                              reply_markup=main_menu())
         return
-    if is_item_url(url):
+    _, kind = sites.classify(url)
+    if kind == "item":
         await analyze_link(message, user, url, monitor)
-    elif is_search_url(url):
-        await add_search(message, user, url, settings, monitor)
+    elif kind == "search":
+        await add_search(message, user, url, rt)
     else:
         await message.answer("Не понял, что это за ссылка. Пришлите ссылку на выдачу или на объявление.")
 

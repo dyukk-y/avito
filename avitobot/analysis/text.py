@@ -110,7 +110,7 @@ _CONDITION_WORDS = [
 
 def analyze(listing: Listing, search_url: str | None = None, median_price: int | None = None) -> Analysis:
     text = listing.text_blob
-    category = detect_category(search_url or listing.url, listing.title)
+    category = "auto" if listing.site == "drom" else detect_category(search_url or listing.url, listing.title)
     a = Analysis(category=category, has_photo=bool(listing.image_url))
     for topic, rx in TOPICS.items():
         if rx.search(text):
@@ -121,9 +121,9 @@ def analyze(listing: Listing, search_url: str | None = None, median_price: int |
     if "состояние" in params:
         a.mentioned.add("condition")
         a.condition = params["состояние"]
-    if any(k in params for k in ("владельцев по птс", "владельцев")):
+    if any(k.startswith("владел") for k in params):
         a.mentioned.add("owners")
-    if "пробег" in params:
+    if any(k.startswith("пробег") for k in params) or re.search(r"\d\s*(тыс\.?\s*)?км", listing.specs):
         a.mentioned.add("mileage")
     if "птс" in params or "паспорт тс" in params:
         a.mentioned.add("pts")

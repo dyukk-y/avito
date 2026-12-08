@@ -56,3 +56,43 @@ ITEM_PAGE = """<!DOCTYPE html><html><head>
 
 BLOCK_PAGE = """<html><head><title>Доступ ограничен: проблема с IP</title></head>
 <body><h2 class="firewall-title">Доступ ограничен: проблема с IP</h2></body></html>"""
+
+
+def drom_card(item_id: str, title: str, price: int, specs: list[str], city: str = "Москва", date: str = "10 минут назад",
+              brand: str = "toyota", model: str = "camry") -> str:
+    spec_html = "".join(f'<span data-ftid="bull_description-item">{s}, </span>' for s in specs)
+    return f"""
+<div data-ftid="bulls-list_bull">
+  <a href="https://moscow.drom.ru/{brand}/{model}/{item_id}.html" class="css-xb5nz8">
+    <img src="https://s.auto.drom.ru/i24/c/photos/fullsize/{item_id}.jpg"/>
+    <div><a data-ftid="bull_title" href="https://moscow.drom.ru/{brand}/{model}/{item_id}.html"><h3>{title}</h3></a></div>
+    <div data-ftid="component_inline-bull-description">{spec_html}</div>
+    <span data-ftid="bull_price">{price:,} ₽</span>
+    <span data-ftid="bull_location">{city}</span>
+    <div data-ftid="bull_date">{date}</div>
+  </a>
+</div>""".replace(",", " ", 0)
+
+
+def drom_page(cards: list[str]) -> str:
+    return f"""<!DOCTYPE html><html><head><title>Продажа Toyota Camry</title></head>
+<body><div data-bulletin-list="true">{"".join(cards)}</div></body></html>"""
+
+
+DROM_ITEM_PAGE = """<!DOCTYPE html><html><head>
+<meta property="og:image" content="//s.auto.drom.ru/photo/big.jpg"/>
+<script type="application/ld+json">{"@type":"Product","name":"Toyota Camry","offers":{"@type":"Offer","price":"2450000"}}</script>
+</head><body>
+<h1><span>Продажа Toyota Camry, 2019 год в Москве</span></h1>
+<table><tbody>
+<tr><th>Двигатель</th><td>бензин, 2.5 л</td></tr>
+<tr><th>Мощность</th><td>181 л.с.</td></tr>
+<tr><th>Коробка передач</th><td>АКПП</td></tr>
+<tr><th>Привод</th><td>передний</td></tr>
+<tr><th>Пробег, км</th><td>85 000</td></tr>
+<tr><th>Руль</th><td>левый</td></tr>
+<tr><th>Город</th><td>Москва</td></tr>
+</tbody></table>
+<div><span>Дополнительно:</span><span>Один владелец, обслуживание у дилера. Без ДТП.</span></div>
+<div>Собственник</div>
+</body></html>"""

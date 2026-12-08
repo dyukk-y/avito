@@ -39,6 +39,12 @@ class Search(Base):
     name: Mapped[str] = mapped_column(String(80))
     # search — обычный поиск; links — служебный «поиск» для объявлений, присланных ссылкой
     kind: Mapped[str] = mapped_column(String(8), default="search")
+    site: Mapped[str] = mapped_column(String(8), default="avito")       # avito | drom
+    # Параметры мастера (JSON) — чтобы перестроить ссылку при изменении настроек; пусто — ссылка вставлена вручную
+    spec: Mapped[str] = mapped_column(Text, default="")
+    # Фильтры по автомобилю (JSON): год, пробег, коробка, топливо, привод, «без битых»
+    car_filters: Mapped[str] = mapped_column(Text, default="")
+    silent: Mapped[bool] = mapped_column(Boolean, default=False)       # уведомления без звука
     url: Mapped[str] = mapped_column(Text)
     interval: Mapped[int] = mapped_column(Integer, default=300)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -81,6 +87,7 @@ class Item(Base):
     image_url: Mapped[str | None] = mapped_column(Text)
     seller: Mapped[str] = mapped_column(String(128), default="")
     has_delivery: Mapped[bool] = mapped_column(Boolean, default=False)
+    specs: Mapped[str] = mapped_column(String(300), default="")
     seller_type: Mapped[str] = mapped_column(String(40), default="")
     seller_rating: Mapped[str] = mapped_column(String(20), default="")
     params: Mapped[str] = mapped_column(Text, default="")   # JSON характеристик со страницы объявления
@@ -131,3 +138,11 @@ class Pending(Base):
     kind: Mapped[str] = mapped_column(String(16), default="new")  # new | price
     old_price: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class KV(Base):
+    """Настройки бота, которые меняются прямо в Telegram (владелец, доступ, прокси, лимиты)."""
+    __tablename__ = "kv"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")

@@ -1,28 +1,246 @@
+"""🛠 Администрирование — вся настройка бота кнопками: доступ, приглашения, пользователи, прокси, лимиты, рассылка."""
 from __future__ import annotations
 
+import asyncio
 from html import escape
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ...db import repo
-from ..callbacks import AdminCB
+from ...monitor.service import Monitor
+from ...runtime import Runtime, parse_proxy_lines
+from ..callbacks import AdmCB, AdminCB
+from ..keyboards import MENU_BUTTONS, cancel_menu, fmt_interval, main_menu
 
 router = Router(name="admin")
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+MIN_INTERVALS = [60, 120, 180, 300, 600]
+MAX_SEARCHES = [3, 5, 10, 20, 50]
+MODES = ["auto", "http", "browser"]
+MODE_TITLES = {"auto": "авто (быстро, при блокировке — браузер)", "http": "только быстрые запросы",
+               "browser": "только браузер Chromium"}
 
-ADMIN_HELP = ("🛠 <b>Админ</b>\n"
-              "/users — пользователи\n"
-              "/allow <code>ID</code> — выдать доступ\n"
-              "/deny <code>ID</code> — забрать доступ (поиски встанут на паузу)\n"
-              "/status — подробный статус с прокси и счётчиками запросов")
+
+class AdminForm(StatesGroup):
+    proxies = State()
+    broadcast = State()
+
+
+def _b(text: str, action: str, v: str | int = "") -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=AdmCB(action=action, v=str(v)).pack())
+
+
+async def home_view(rt: Runtime, monitor: Monitor) -> tuple[str, InlineKeyboardMarkup]:
+    g = await repo.search_stats()
+    f = monitor.fetcher
+    lines = ["🛠 <b>Администрирование</b>\n",
+             f"👑 Владелец: <code>{rt.owner_id or '—'}</code> · админов: {len(rt.admins)}",
+             f"🔐 Доступ: {'🔒 закрытый — только по приглашению' if rt.is_private else '🔓 открытый — для всех'}",
+             f"👥 Пользователей: {g['users']} · отслеживаний: {g['active']} из {g['searches']} работают",
+             f"🌐 Прокси: {len(rt.proxies) or 'нет (прямое соединение)'}",
+             f"⚙️ Загрузка: {MODE_TITLES.get(rt.fetch_mode, rt.fetch_mode)}",
+             f"⏱ Мин. интервал: {fmt_interval(rt.min_interval)} · 🔢 лимит отслеживаний: {rt.max_searches}",
+             f"\n📡 Запросов: {f.stats['requests']} · успешно {f.stats['ok']} · блокировок {f.stats['blocked']} · "
+             f"ошибок {f.stats['errors']} · отправлено карточек {monitor.total_sent}"]
+    if f.last_error:
+        lines.append(f"⚠️ Последняя ошибка: {escape(f.last_error[:160])}")
+    kb = InlineKeyboardBuilder()
+    kb.row(_b("🔓 Сделать открытым" if rt.is_private else "🔒 Сделать закрытым", "priv"))
+    kb.row(_b("🔗 Пригласительная ссылка", "inv"), _b("👥 Пользователи", "users"))
+    kb.row(_b(f"🌐 Прокси ({len(rt.proxies)})", "px"), _b(f"⚙️ Загрузка: {rt.fetch_mode}", "mode"))
+    kb.row(_b(f"⏱ Мин. интервал: {fmt_interval(rt.min_interval)}", "minint"),
+           _b(f"🔢 Лимит: {rt.max_searches}", "maxs"))
+    kb.row(_b("📢 Рассылка всем", "bc"), _b("🔄 Обновить", "home"))
+    return "\n".join(lines), kb.as_markup()
+
+
+async def _edit(cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup) -> None:
+    try:
+        await cb.message.edit_text(text, reply_markup=kb, link_preview_options=NO_PREVIEW)
+    except TelegramBadRequest:
+        pass
 
 
 @router.message(Command("admin"))
-async def cmd_admin(message: Message, is_admin: bool) -> None:
+async def cmd_admin(message: Message, is_admin: bool, rt: Runtime, monitor: Monitor) -> None:
     if is_admin:
-        await message.answer(ADMIN_HELP)
+        text, kb = await home_view(rt, monitor)
+        await message.answer(text, reply_markup=kb, link_preview_options=NO_PREVIEW)
 
+
+@router.callback_query(AdmCB.filter())
+async def cb_admin(cb: CallbackQuery, callback_data: AdmCB, is_admin: bool, rt: Runtime, monitor: Monitor,
+                   state: FSMContext) -> None:
+    if not is_admin:
+        await cb.answer("Только для администратора", show_alert=True)
+        return
+    a, v = callback_data.action, callback_data.v
+    note = ""
+    if a == "priv":
+        await rt.set_private(not rt.is_private)
+        note = "🔒 Бот закрыт: пускаю только по приглашению" if rt.is_private else "🔓 Бот открыт для всех"
+    elif a == "mode":
+        await rt.set_fetch_mode(MODES[(MODES.index(rt.fetch_mode) + 1) % len(MODES)] if rt.fetch_mode in MODES else "auto")
+        note = MODE_TITLES[rt.fetch_mode]
+    elif a == "minint":
+        cur = rt.min_interval
+        await rt.set_limit("min_interval", MIN_INTERVALS[(MIN_INTERVALS.index(cur) + 1) % len(MIN_INTERVALS)]
+                           if cur in MIN_INTERVALS else 120)
+        note = f"Минимальный интервал: {fmt_interval(rt.min_interval)}"
+    elif a == "maxs":
+        cur = rt.max_searches
+        await rt.set_limit("max_searches", MAX_SEARCHES[(MAX_SEARCHES.index(cur) + 1) % len(MAX_SEARCHES)]
+                           if cur in MAX_SEARCHES else 10)
+        note = f"Лимит отслеживаний на человека: {rt.max_searches}"
+    elif a in {"inv", "invnew"}:
+        code = rt.invite_code if a == "inv" and rt.invite_code else await rt.new_invite()
+        me = await cb.bot.me()
+        link = f"https://t.me/{me.username}?start=inv_{code}"
+        kb = InlineKeyboardBuilder()
+        kb.row(_b("🔄 Новая ссылка (старая перестанет работать)", "invnew"))
+        kb.row(_b("⬅️ Назад", "home"))
+        await _edit(cb, f"🔗 <b>Пригласительная ссылка</b>\n\nКто откроет её — сразу получит доступ к боту:\n"
+                        f"<code>{link}</code>\n\n<i>Нажмите на ссылку, чтобы скопировать, и отправьте другу.</i>",
+                    kb.as_markup())
+        await cb.answer()
+        return
+    elif a == "users" or a.startswith("u"):
+        if a == "ua":
+            u = await repo.get_user(int(v))
+            if u and int(v) != rt.owner_id:
+                await repo.set_user_allowed(int(v), not u.is_allowed)
+                note = "Доступ выдан" if not u.is_allowed else "Доступ закрыт, отслеживания на паузе"
+        elif a == "uadm" and int(v) != rt.owner_id:
+            await rt.set_admin(int(v), not rt.is_admin(int(v)))
+            note = "Права администратора изменены"
+        rows = await repo.list_users(30)
+        lines = ["👥 <b>Пользователи</b> (последние 30)\n✅ — есть доступ, 🔒 — нет, 👑 — админ, 🚫 — заблокировал бота\n"]
+        kb = InlineKeyboardBuilder()
+        for u, n in rows:
+            mark = "👑" if rt.is_admin(u.id) else ("✅" if u.is_allowed else "🔒")
+            if u.is_blocked_bot:
+                mark = "🚫"
+            name = escape(u.full_name or "—")[:25] + (f" @{escape(u.username)}" if u.username else "")
+            lines.append(f"{mark} {name} · <code>{u.id}</code> · отслеживаний {n}")
+            if u.id != rt.owner_id:
+                kb.row(_b(f"{'🔒 Закрыть' if u.is_allowed else '✅ Открыть'}: {(u.full_name or str(u.id))[:18]}", "ua", u.id),
+                       _b("👑 Админ" if not rt.is_admin(u.id) else "Снять админа", "uadm", u.id))
+        kb.row(_b("⬅️ Назад", "home"))
+        await _edit(cb, "\n".join(lines)[:4000], kb.as_markup())
+        await cb.answer(note)
+        return
+    elif a in {"px", "pxdel", "pxclr", "pxtest"}:
+        if a == "pxdel":
+            proxies = list(rt.proxies)
+            if v.isdigit() and int(v) < len(proxies):
+                proxies.pop(int(v))
+                await rt.set_proxies(proxies)
+                note = "Прокси удалён"
+        elif a == "pxclr":
+            await rt.set_proxies([])
+            note = "Все прокси удалены — работаю напрямую"
+        results: dict[int, str] = {}
+        if a == "pxtest":
+            await cb.answer("🧪 Проверяю прокси…")
+            checks = await asyncio.gather(*(monitor.fetcher.test_proxy(p) for p in rt.proxies or [None]),
+                                          return_exceptions=True)
+            for i, r in enumerate(checks):
+                results[i] = f"{'✅' if not isinstance(r, Exception) and r[0] else '❌'} " + (
+                    r[1] if not isinstance(r, Exception) else str(r)[:60])
+        text, kb = _proxies_view(rt, results)
+        await _edit(cb, text, kb)
+        if a != "pxtest":
+            await cb.answer(note)
+        return
+    elif a == "pxadd":
+        await state.set_state(AdminForm.proxies)
+        await cb.answer()
+        await cb.message.answer("🌐 Пришлите прокси — по одному в строке. Подходит любой формат:\n"
+                                "<code>http://user:pass@1.2.3.4:8000</code>\n<code>1.2.3.4:8000:user:pass</code>\n"
+                                "<code>user:pass@1.2.3.4:8000</code>\n<code>socks5://1.2.3.4:1080</code>\n\n"
+                                "Лучше всего — мобильные или резидентские прокси России.", reply_markup=cancel_menu())
+        return
+    elif a == "bc":
+        await state.set_state(AdminForm.broadcast)
+        await cb.answer()
+        await cb.message.answer("📢 Пришлите текст рассылки — его получат все пользователи с доступом.",
+                                reply_markup=cancel_menu())
+        return
+    text, kb = await home_view(rt, monitor)
+    await _edit(cb, text, kb)
+    await cb.answer(note)
+
+
+def _proxies_view(rt: Runtime, results: dict[int, str]) -> tuple[str, InlineKeyboardMarkup]:
+    lines = ["🌐 <b>Прокси для Авито и Дрома</b>\n"]
+    if not rt.proxies:
+        lines.append("Прокси не заданы — запросы идут напрямую с сервера. Если сайты начнут ограничивать доступ, "
+                     "добавьте мобильные или резидентские прокси России.")
+        if results:
+            lines.append(f"\nПрямое соединение: {escape(results.get(0, ''))}")
+    for i, p in enumerate(rt.proxies):
+        safe = p.split("@")[-1]
+        lines.append(f"{i + 1}. <code>{escape(safe)}</code> {escape(results.get(i, ''))}")
+    kb = InlineKeyboardBuilder()
+    for i, _ in enumerate(rt.proxies[:20]):
+        kb.button(text=f"❌ {i + 1}", callback_data=AdmCB(action="pxdel", v=str(i)))
+    kb.adjust(5)
+    kb.row(_b("➕ Добавить", "pxadd"), _b("🧪 Проверить", "pxtest"))
+    if rt.proxies:
+        kb.row(_b("🗑 Удалить все", "pxclr"))
+    kb.row(_b("⬅️ Назад", "home"))
+    return "\n".join(lines), kb.as_markup()
+
+
+@router.message(AdminForm.proxies, F.text, ~F.text.in_(MENU_BUTTONS))
+async def add_proxies(message: Message, state: FSMContext, is_admin: bool, rt: Runtime) -> None:
+    if not is_admin:
+        return
+    ok, bad = parse_proxy_lines(message.text)
+    if not ok:
+        await message.answer("Не нашёл ни одного прокси. Пример: <code>1.2.3.4:8000:user:pass</code>")
+        return
+    merged = list(dict.fromkeys(rt.proxies + ok))
+    await rt.set_proxies(merged)
+    await state.clear()
+    try:
+        await message.delete()  # не оставляем пароли от прокси в переписке
+    except TelegramBadRequest:
+        pass
+    text = f"✅ Добавлено прокси: {len(ok)}. Всего: {len(merged)}."
+    if bad:
+        text += "\nНе понял строки:\n" + "\n".join(f"• <code>{escape(b[:60])}</code>" for b in bad[:10])
+    await message.answer(text, reply_markup=main_menu())
+    view, kb = _proxies_view(rt, {})
+    await message.answer(view, reply_markup=kb)
+
+
+@router.message(AdminForm.broadcast, F.text, ~F.text.in_(MENU_BUTTONS))
+async def broadcast(message: Message, state: FSMContext, is_admin: bool) -> None:
+    if not is_admin:
+        return
+    await state.clear()
+    rows = await repo.list_users(10_000)
+    sent = 0
+    for u, _ in rows:
+        if not u.is_allowed or u.is_blocked_bot:
+            continue
+        try:
+            await message.bot.send_message(u.id, f"📢 {escape(message.text)}")
+            sent += 1
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+    await message.answer(f"📢 Рассылка отправлена: {sent} пользователям.", reply_markup=main_menu())
+
+
+# --------------------------------------------------------------- команды (для тех, кто любит текстом)
 
 @router.message(Command("users"))
 async def cmd_users(message: Message, is_admin: bool) -> None:
@@ -31,11 +249,9 @@ async def cmd_users(message: Message, is_admin: bool) -> None:
     rows = await repo.list_users(50)
     lines = [f"👥 <b>Пользователи</b> ({len(rows)}):"]
     for u, n in rows:
-        mark = "✅" if u.is_allowed else "🔒"
-        if u.is_blocked_bot:
-            mark = "🚫"
+        mark = "🚫" if u.is_blocked_bot else ("✅" if u.is_allowed else "🔒")
         name = escape(u.full_name or "—") + (f" @{escape(u.username)}" if u.username else "")
-        lines.append(f"{mark} <code>{u.id}</code> {name} — поисков {n}")
+        lines.append(f"{mark} <code>{u.id}</code> {name} — отслеживаний {n}")
     await message.answer("\n".join(lines)[:4000])
 
 
@@ -64,7 +280,10 @@ async def cb_allow(cb: CallbackQuery, callback_data: AdminCB, is_admin: bool) ->
         return
     await repo.set_user_allowed(callback_data.uid, True)
     await cb.answer("Доступ выдан")
-    await cb.message.edit_text(cb.message.html_text + "\n\n✅ Доступ выдан")
+    try:
+        await cb.message.edit_text(cb.message.html_text + "\n\n✅ Доступ выдан")
+    except TelegramBadRequest:
+        pass
     try:
         await cb.bot.send_message(callback_data.uid, "✅ Вам открыт доступ к боту. Нажмите /start")
     except Exception:

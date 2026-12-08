@@ -1,0 +1,170 @@
+"""Разбор HTML Дрома: выдача (auto.drom.ru) и страница объявления.
+
+Дром размечает элементы атрибутами data-ftid — они стабильнее, чем CSS-классы.
+Для каждого поля есть запасные способы найти его.
+"""
+from __future__ import annotations
+
+import json
+import re
+
+from bs4 import BeautifulSoup, Tag
+
+from ..avito.parser import Listing, clean_multiline, clean_text, parse_price
+from .urls import extract_item_id, normalize_item_url
+
+_HREF_RE = re.compile(r"drom\.ru/.*?/\d{6,12}\.html|^/.*?/\d{6,12}\.html")
+
+
+def _txt(tag: Tag | None) -> str:
+    return clean_text(tag.get_text(" ", strip=True)) if tag else ""
+
+
+def _image(card: Tag) -> str | None:
+    img = card.find("img")
+    if not img:
+        return None
+    srcset = img.get("srcset") or img.get("data-srcset") or ""
+    if srcset:
+        last = srcset.split(",")[-1].strip().split(" ")[0]
+        if last.startswith("http"):
+            return last
+    for attr in ("src", "data-src"):
+        val = img.get(attr) or ""
+        if val.startswith("//"):
+            val = "https:" + val
+        if val.startswith("http"):
+            return val
+    return None
+
+
+def _card_link(card: Tag) -> str:
+    if card.name == "a" and card.get("href"):
+        return card["href"]
+    a = card.select_one('a[data-ftid="bull_title"]') or card.find("a", href=_HREF_RE)
+    return a.get("href", "") if a else ""
+
+
+def parse_search(html: str | None) -> list[Listing]:
+    if not html:
+        return []
+    soup = BeautifulSoup(html, "lxml")
+    cards = soup.select('[data-ftid="bulls-list_bull"]')
+    if not cards:  # запасной вариант: каждая ссылка на объявление с заголовком
+        cards = [a for a in soup.find_all("a", href=_HREF_RE) if a.find(["h3", "span", "div"])]
+    out: list[Listing] = []
+    seen: set[str] = set()
+    for card in cards:
+        listing = _parse_card(card)
+        if listing and listing.item_id not in seen:
+            seen.add(listing.item_id)
+            out.append(listing)
+    return out
+
+
+def _parse_card(card: Tag) -> Listing | None:
+    href = _card_link(card)
+    if not href:
+        return None
+    if href.startswith("/"):
+        href = "https://auto.drom.ru" + href
+    item_id = extract_item_id(href)
+    if not item_id:
+        return None
+    title = _txt(card.select_one('[data-ftid="bull_title"]') or card.find("h3")) or "Автомобиль"
+    price_tag = card.select_one('[data-ftid="bull_price"]')
+    price = parse_price(_txt(price_tag)) if price_tag else None
+    if price is None:
+        m = re.search(r"(\d[\d\s ]{3,})\s*₽", card.get_text(" ", strip=True))
+        price = parse_price(m.group(1)) if m else None
+    spec_items = [_txt(t) for t in card.select('[data-ftid="bull_description-item"]')]
+    specs = ", ".join(s.strip(" ,") for s in spec_items if s.strip(" ,"))
+    if not specs:
+        specs = _txt(card.select_one('[data-ftid="component_inline-bull-description"]'))
+    location = _txt(card.select_one('[data-ftid="bull_location"]'))
+    date = _txt(card.select_one('[data-ftid="bull_date"]'))
+    badge = _txt(card.select_one('[data-ftid="bull_label_price-estimation"]')) or _txt(
+        card.select_one('[data-ftid="component_price-estimation"]'))
+    return Listing(
+        item_id=item_id, title=clean_text(title, 200), url=normalize_item_url(href), price=price,
+        description=badge, address=clean_text(location, 120), date_text=clean_text(date, 40),
+        image_url=_image(card), site="drom", specs=clean_text(specs, 300),
+    )
+
+
+def parse_item_page(html: str | None, url: str = "") -> Listing | None:
+    if not html:
+        return None
+    soup = BeautifulSoup(html, "lxml")
+
+    def meta(prop: str) -> str:
+        tag = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
+        return str(tag.get("content", "")) if tag else ""
+
+    price = None
+    ld_description = ""
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        try:
+            data = json.loads(script.string or "{}")
+        except (ValueError, TypeError):
+            continue
+        for obj in data if isinstance(data, list) else [data]:
+            if not isinstance(obj, dict):
+                continue
+            offers = obj.get("offers")
+            if isinstance(offers, dict) and price is None:
+                price = parse_price(str(offers.get("price", "")))
+            if obj.get("description") and not ld_description:
+                ld_description = str(obj["description"])
+
+    h1 = soup.find("h1")
+    title = _txt(h1) or meta("og:title")
+    title = re.sub(r"^Продажа\s+", "", title)
+    title = re.sub(r"\s+(в|во)\s+[А-ЯЁ][\w\-\s]*$", "", title)
+    title = re.sub(r"(\d{4})\s+год$", r"\1", title)
+
+    if price is None:
+        price_tag = soup.select_one('[data-ftid="component_price"]') or soup.select_one('[class*="price"]')
+        price = parse_price(_txt(price_tag)) if price_tag else None
+    if price is None:
+        m = re.search(r"(\d[\d\s ]{3,})\s*₽", soup.get_text(" ", strip=True))
+        price = parse_price(m.group(1)) if m else None
+
+    params: dict[str, str] = {}
+    for tr in soup.select("table tr"):
+        th, td = tr.find("th"), tr.find("td")
+        if th and td:
+            k, v = _txt(th).rstrip(":"), _txt(td)
+            if k and v and v not in {"Неизвестно", "Нет данных"} and len(k) < 40:
+                params[k] = v
+
+    description = ""
+    for tag in soup.find_all(string=re.compile(r"^\s*Дополнительно:?\s*$")):
+        block = tag.find_parent(["span", "div", "th", "td"])
+        nxt = block.find_next_sibling() if block else None
+        if nxt:
+            description = clean_multiline(nxt.get_text("\n", strip=True), 3500)
+            break
+    if not description:
+        description = clean_multiline(ld_description or meta("og:description"), 3500)
+
+    seller_type = ""
+    page_text = soup.get_text(" ", strip=True).lower()
+    if "собственник" in page_text or "частное лицо" in page_text:
+        seller_type = "Частное лицо"
+    elif "автосалон" in page_text or "дилер" in page_text:
+        seller_type = "Компания"
+
+    city = params.pop("Город", "")
+    specs = ", ".join(v for k, v in params.items() if k in {"Двигатель", "Коробка передач", "Привод", "Пробег, км", "Пробег"})
+    item_id = extract_item_id(url) if url else None
+    if not item_id and not title:
+        return None
+    image = meta("og:image") or None
+    if image and image.startswith("//"):
+        image = "https:" + image
+    return Listing(
+        item_id=item_id or "", title=clean_text(title, 200) or "Автомобиль", url=normalize_item_url(url) if url else "",
+        price=price, description=description, address=city, image_url=image, seller_type=seller_type,
+        params=params, is_full=True, site="drom", specs=clean_text(specs, 300),
+    )

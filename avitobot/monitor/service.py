@@ -11,10 +11,12 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 
+from .. import sites
+from ..analysis.cars import passes_car_filters
 from ..analysis.price import PriceStats, compute_stats
 from ..analysis.text import analyze
 from ..avito.fetcher import Fetcher
-from ..avito.parser import BlockedError, Listing, parse_age, parse_item_page, parse_search
+from ..avito.parser import BlockedError, Listing, parse_age
 from ..bot.cards import card_keyboard, card_text, money
 from ..config import Settings
 from ..db import repo
@@ -122,7 +124,7 @@ class Monitor:
     def is_checking(self, search_id: int) -> bool:
         return search_id in self._running
 
-    async def check_now(self, search_id: int) -> CheckResult:
+    async def check_now(self, search_id: int, quiet: bool = False) -> CheckResult:
         """Проверка по кнопке «🔄 Проверить сейчас»."""
         if search_id in self._running:
             return CheckResult(ok=False, error="проверка уже идёт")
@@ -132,26 +134,27 @@ class Monitor:
         self._running.add(search_id)
         try:
             async with self._sem:
-                return await self.check(search, manual=True)
+                return await self.check(search, manual=True, quiet=quiet)
         finally:
             self._running.discard(search_id)
 
     # ------------------------------------------------------------ проверка одного поиска
 
-    async def check(self, search: Search, manual: bool = False) -> CheckResult:
+    async def check(self, search: Search, manual: bool = False, quiet: bool = False) -> CheckResult:
         now = repo.utcnow()
         try:
             html = await self.fetcher.get(search.url, use_cache=not manual)
-            listings = parse_search(html)
+            listings = sites.parse_search(search.site or "avito", html)
         except LookupError as exc:
             await repo.update_search(search.id, is_active=False, last_error=str(exc), last_check_at=now)
-            await self._send_text(search.user_id, f"⛔ Поиск «{search.name}» остановлен: {exc}. "
-                                                  "Проверьте ссылку в разделе «🔎 Мои поиски».")
+            if not quiet:
+                await self._send_text(search.user_id, f"⛔ Поиск «{_esc(search.name)}» остановлен: {_esc(str(exc))}. "
+                                                      "Проверьте параметры в разделе «🔎 Мои отслеживания».")
             return CheckResult(ok=False, error=str(exc))
         except Exception as exc:
             return await self._on_error(search, exc, now)
 
-        if not listings and 'data-marker="item"' not in html:
+        if not listings and not sites.has_cards_marker(search.site or "avito", html):
             # пустая выдача бывает и на законных основаниях, но без единой карточки это скорее смена вёрстки
             log.info("Поиск %s: карточек не найдено (размер страницы %d)", search.id, len(html))
 
@@ -165,29 +168,31 @@ class Monitor:
         result = CheckResult(ok=True, total=len(listings), new=len(fresh), first_run=not search.initialized)
 
         if not search.initialized:
-            await repo.add_items(search.id, fresh, notified=True)
+            await repo.add_items(search.id, fresh, notified=False)
             await repo.update_search(search.id, initialized=True, **self._ok_fields(search, now, len(listings), 0))
             stats = compute_stats([l.price for l in listings if l.price])
             text = (f"✅ <b>{_esc(search.name)}</b>: запомнил {len(listings)} объявлений в выдаче.\n"
-                    f"Дальше присылаю только <b>новые</b> — каждые {search.interval // 60} мин.")
+                    f"Дальше присылаю только <b>новые</b> — проверка каждые {search.interval // 60} мин.")
             if stats:
                 text += (f"\n📊 Цены сейчас: обычно {money(stats.low)} – {money(stats.high)}, "
                          f"медиана {money(stats.median)}")
             if not listings:
                 text += ("\n\n⚠️ В выдаче не нашлось ни одного объявления. Если на сайте они есть — "
-                         "возможно, Авито показал проверку. Бот попробует снова.")
-            await self._send_text(search.user_id, text)
+                         "возможно, сайт показал проверку. Бот попробует снова.")
+            if not quiet:
+                await self._send_text(search.user_id, text)
             return result
 
         stats = compute_stats(await repo.recent_prices(search.id) + [l.price for l in fresh if l.price])
         include, exclude = parse_words(search.include_words), parse_words(search.exclude_words)
+        car_flt = _json(search.car_filters)
         hidden = await repo.hidden_ids(user.id, ids)
         max_age = timedelta(hours=self.settings.MAX_ITEM_AGE_HOURS)
 
         to_notify: list[Listing] = []
         silent: list[Listing] = []
         for l in fresh:
-            reason = self._skip_reason(l, search, include, exclude, hidden, stats, max_age)
+            reason = self._skip_reason(l, search, include, exclude, hidden, stats, max_age, car_flt)
             if reason:
                 result.skipped[reason] = result.skipped.get(reason, 0) + 1
                 silent.append(l)
@@ -218,7 +223,7 @@ class Monitor:
                     continue
                 await repo.update_item_price(old.id, l.price)
                 if l.price < old.price and l.item_id not in hidden and passes(
-                        l, search.min_price, search.max_price, include, exclude)[0]:
+                        l, search.min_price, search.max_price, include, exclude)[0] and passes_car_filters(l, car_flt)[0]:
                     drop = (old.price - l.price) / old.price
                     if drop >= 0.03:  # копеечные изменения не интересны
                         result.price_drops += 1
@@ -235,12 +240,15 @@ class Monitor:
         return result
 
     def _skip_reason(self, l: Listing, search: Search, include: list[str], exclude: list[str], hidden: set[str],
-                     stats: PriceStats | None, max_age: timedelta) -> str:
+                     stats: PriceStats | None, max_age: timedelta, car_flt: dict | None = None) -> str:
         if l.item_id in hidden:
             return "скрыто"
         ok, why = passes(l, search.min_price, search.max_price, include, exclude)
         if not ok:
             return why if not why.startswith("стоп-слово") else "стоп-слова"
+        ok, why = passes_car_filters(l, car_flt or {})
+        if not ok:
+            return why
         age = parse_age(l.date_text, datetime.now(self.settings.tz).replace(tzinfo=None))
         if age is not None and age > max_age:
             return "старое (поднятое/VIP)"
@@ -280,11 +288,12 @@ class Monitor:
                         stats: PriceStats | None, kind: str = "new", old_price: int | None = None) -> bool:
         a = analyze(listing, search.url, stats.median if stats else None)
         kb = card_keyboard(item.id, listing.url)
+        silent = bool(search.silent)
         if user.show_photos and listing.image_url:
             caption = card_text(listing, a, search.name, stats, kind, old_price, max_len=1024)
             try:
                 await self._call(self.bot.send_photo, chat_id=user.id, photo=listing.image_url,
-                                 caption=caption, reply_markup=kb)
+                                 caption=caption, reply_markup=kb, disable_notification=silent)
                 self.total_sent += 1
                 return True
             except TelegramForbiddenError:
@@ -293,7 +302,7 @@ class Monitor:
             except TelegramBadRequest as exc:
                 log.info("Фото не отправилось (%s), шлю текстом", exc)
         text = card_text(listing, a, search.name, stats, kind, old_price, max_len=4000)
-        ok = await self._send_text(user.id, text, kb, preview_url=listing.url)
+        ok = await self._send_text(user.id, text, kb, preview_url=listing.url, silent=silent)
         if ok:
             self.total_sent += 1
         return ok
@@ -305,12 +314,12 @@ class Monitor:
         await self._send_text(user_id, "\n".join(lines))
 
     async def _send_text(self, chat_id: int, text: str, kb: InlineKeyboardMarkup | None = None,
-                         preview_url: str | None = None) -> bool:
+                         preview_url: str | None = None, silent: bool = False) -> bool:
         preview = (LinkPreviewOptions(url=preview_url, prefer_small_media=True, show_above_text=False)
                    if preview_url else LinkPreviewOptions(is_disabled=True))
         try:
             await self._call(self.bot.send_message, chat_id=chat_id, text=text, reply_markup=kb,
-                             link_preview_options=preview)
+                             link_preview_options=preview, disable_notification=silent)
             return True
         except TelegramForbiddenError:
             await repo.mark_user_blocked_bot(chat_id)
@@ -356,7 +365,16 @@ class Monitor:
 
     async def load_full(self, url: str) -> Listing | None:
         html = await self.fetcher.get(url)
-        return parse_item_page(html, url)
+        return sites.parse_item(sites.site_of(url) or "avito", html, url)
+
+
+def _json(raw: str | None) -> dict:
+    import json
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _esc(text: str) -> str:

@@ -35,6 +35,8 @@ def card_text(l: Listing, a: Analysis, search_name: str = "", stats: PriceStats 
             price_line += f"\n📊 {verdict} · медиана {fmt_price(stats.median)} ₽"
     lines.append(price_line)
 
+    if l.specs:
+        lines.append(f"⚙️ {escape(l.specs)}")
     meta = []
     if l.address:
         meta.append(f"📍 {escape(l.address)}")
@@ -79,7 +81,7 @@ def _cut(text: str, n: int) -> str:
 
 def card_keyboard(pk: int, url: str, in_favorites: bool = False, full: bool = False) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.row(InlineKeyboardButton(text="🔗 Открыть на Авито", url=url),
+    kb.row(InlineKeyboardButton(text="🔗 Открыть на Дроме" if "drom.ru" in url else "🔗 Открыть на Авито", url=url),
            InlineKeyboardButton(text="💬 Вопросы продавцу", callback_data=ItemCB(action="q", pk=pk).pack()))
     row = [InlineKeyboardButton(text="⭐ В избранном" if in_favorites else "⭐ В избранное",
                                 callback_data=ItemCB(action="fav", pk=pk).pack()),
@@ -98,7 +100,9 @@ def full_text(l: Listing, a: Analysis, stats: PriceStats | None = None) -> str:
         if verdict:
             lines.append(f"📊 {verdict}\n     обычно {fmt_price(stats.low)}–{fmt_price(stats.high)} ₽, "
                          f"медиана {fmt_price(stats.median)} ₽ ({stats.count} объявл.)")
-    lines.append(f"🏷 Категория: {CATEGORY_NAMES.get(a.category, 'Разное')}")
+    lines.append(f"🏷 {'Дром' if l.site == 'drom' else 'Авито'} · {CATEGORY_NAMES.get(a.category, 'Разное')}")
+    if l.specs:
+        lines.append(f"⚙️ {escape(l.specs)}")
     if l.address:
         lines.append(f"📍 {escape(l.address)}")
     if l.date_text:
@@ -125,8 +129,12 @@ def full_text(l: Listing, a: Analysis, stats: PriceStats | None = None) -> str:
         lines.extend(f"⚠️ {escape(f)}" for f in a.flags)
     else:
         lines.append("• Тревожных признаков не нашёл ✅")
-    lines.append("\n<i>Совет: оплачивайте только при встрече или через Авито Доставку, "
-                 "не переходите по ссылкам из переписки.</i>")
+    if l.site == "drom":
+        lines.append("\n<i>Совет: не вносите предоплату и «бронь», сверьте VIN и номер ПТС с документами, "
+                     "проверьте авто по базам ГИБДД/ФНП и на независимом сервисе до покупки.</i>")
+    else:
+        lines.append("\n<i>Совет: оплачивайте только при встрече или через Авито Доставку, "
+                     "не переходите по ссылкам из переписки.</i>")
     return "\n".join(lines)[:4000]
 
 

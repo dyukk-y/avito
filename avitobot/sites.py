@@ -1,0 +1,72 @@
+"""Площадки (Авито, Дром): единая точка для ссылок и парсеров."""
+from __future__ import annotations
+
+from .avito import parser as avito_parser
+from .avito import urls as avito_urls
+from .avito.parser import Listing
+from .drom import parser as drom_parser
+from .drom import urls as drom_urls
+
+NAMES = {"avito": "Авито", "drom": "Дром"}
+ICONS = {"avito": "🟢", "drom": "🚗"}
+
+
+def find_url(text: str | None) -> str | None:
+    """Первая ссылка на Авито или Дром в тексте."""
+    if not text:
+        return None
+    candidates = [u for u in (avito_urls.find_avito_url(text), drom_urls.find_drom_url(text)) if u]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda u: text.find(u))
+
+
+def site_of(url: str) -> str | None:
+    if avito_urls.is_avito_url(url):
+        return "avito"
+    if drom_urls.is_drom_url(url):
+        return "drom"
+    return None
+
+
+def classify(url: str) -> tuple[str | None, str | None]:
+    """(площадка, «item» | «search» | None)."""
+    site = site_of(url)
+    if site == "avito":
+        if avito_urls.is_item_url(url):
+            return site, "item"
+        return site, "search" if avito_urls.is_search_url(url) else None
+    if site == "drom":
+        if drom_urls.is_item_url(url):
+            return site, "item"
+        return site, "search" if drom_urls.is_search_url(url) else None
+    return None, None
+
+
+def normalize_search(site: str, url: str) -> str:
+    return drom_urls.normalize_search_url(url) if site == "drom" else avito_urls.normalize_search_url(url)
+
+
+def normalize_item(site: str, url: str) -> str:
+    return drom_urls.normalize_item_url(url) if site == "drom" else avito_urls.normalize_item_url(url)
+
+
+def item_id(site: str, url: str) -> str | None:
+    return drom_urls.extract_item_id(url) if site == "drom" else avito_urls.extract_item_id(url)
+
+
+def suggest_name(site: str, url: str) -> str:
+    return drom_urls.suggest_name(url) if site == "drom" else avito_urls.suggest_search_name(url)
+
+
+def parse_search(site: str, html: str) -> list[Listing]:
+    return drom_parser.parse_search(html) if site == "drom" else avito_parser.parse_search(html)
+
+
+def parse_item(site: str, html: str, url: str) -> Listing | None:
+    return drom_parser.parse_item_page(html, url) if site == "drom" else avito_parser.parse_item_page(html, url)
+
+
+def has_cards_marker(site: str, html: str) -> bool:
+    marker = 'data-ftid="bulls-list_bull"' if site == "drom" else 'data-marker="item"'
+    return marker in html

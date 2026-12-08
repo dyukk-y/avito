@@ -47,12 +47,14 @@ def buttons(params) -> list[dict]:
 async def test_start_and_add_search_by_link(env):
     send, s, fetcher, monitor = env
     await send(msg_update("/start"))
-    assert "Avito Monitor" in s.texts()[-1]
+    assert "Авито + Дром монитор" in s.texts()[0]
+    assert "владелец" in s.texts()[1]  # первый пользователь — владелец, без всяких настроек
     s.clear()
     await send(msg_update("Смотри https://www.avito.ru/moskva/telefony?q=iphone&context=abc"))
     texts = s.texts()
     assert "добавлен" in texts[0]
-    assert "https://www.avito.ru/moskva/telefony?q=iphone&amp;s=104" in texts[1]
+    card_params = s.sent("SendMessage")[1]
+    assert any(b.get("url") == "https://www.avito.ru/moskva/telefony?q=iphone&s=104" for b in buttons(card_params))
     searches = await repo.list_searches(1)
     assert len(searches) == 1 and searches[0].name == "«iphone» · Москва"
 
@@ -205,14 +207,14 @@ async def test_private_mode(db, bot, fake_session, fetcher, tmp_path):
     stranger = User(id=5, is_bot=False, first_name="Гость")
     await dp.feed_update(bot, msg_update("/start", user=stranger))
     texts = fake_session.texts()
-    assert "Бот закрытый" in texts[0]
-    assert any("Новый посетитель" in t for t in texts)  # админ получил уведомление
+    assert "личный бот" in texts[0]
+    assert any("Хочет пользоваться ботом" in t for t in texts)  # админ получил уведомление
     allow = next(p for p in fake_session.sent("SendMessage") if p["chat_id"] == 1)
     fake_session.clear()
     await dp.feed_update(bot, cb_update(buttons(allow)[0]["callback_data"], user=TG_USER))
     fake_session.clear()
     await dp.feed_update(bot, msg_update("/start", user=stranger))
-    assert "Avito Monitor" in fake_session.texts()[0]
+    assert "Авито + Дром монитор" in fake_session.texts()[0]
 
 
 async def test_check_now_status_full_and_favorites(env):

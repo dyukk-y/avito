@@ -37,3 +37,9 @@ class FavCB(CallbackData, prefix="fv"):
 class AdminCB(CallbackData, prefix="ad"):
     action: str   # allow, deny
     uid: int
+
+
+class AdmCB(CallbackData, prefix="adm"):
+    """Панель администратора."""
+    action: str
+    v: str = ""

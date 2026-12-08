@@ -322,6 +322,32 @@ class Fetcher:
             raise BlockedError(blocked)
         raise ConnectionError(self.last_error or "не удалось загрузить страницу") from last
 
+    def set_proxies(self, proxies: list[str]) -> None:
+        """Новый список прокси из настроек бота — без перезапуска."""
+        self.pool = ProxyPool.from_list(proxies)
+        self._cache.clear()
+
+    def set_mode(self, mode: str) -> None:
+        if mode in {"http", "browser", "auto"}:
+            self.mode = mode
+            if mode != "http":
+                self.browser.available = None  # дать браузеру ещё шанс
+
+    async def test_proxy(self, proxy: str | None, url: str = "https://www.avito.ru/") -> tuple[bool, str]:
+        """Проверка одного прокси: (работает?, пояснение)."""
+        import time as _t
+        start = _t.monotonic()
+        try:
+            result = await self.http.fetch(url, proxy)
+        except Exception as exc:
+            await self.http.reset(proxy)
+            return False, f"нет соединения ({type(exc).__name__})"
+        ms = int((_t.monotonic() - start) * 1000)
+        reason = detect_block(result.html, result.status)
+        if reason:
+            return False, f"Авито блокирует: {reason}"
+        return True, f"работает, {ms} мс"
+
     async def close(self) -> None:
         await self.http.close()
         await self.browser.close()

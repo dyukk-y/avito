@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from sqlalchemy import event
+from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from .models import Base
@@ -24,8 +24,29 @@ async def init_db(url: str) -> async_sessionmaker:
         event.listen(engine.sync_engine, "connect", _sqlite_pragmas)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_add_missing_columns)
     SessionFactory = async_sessionmaker(engine, expire_on_commit=False)
     return SessionFactory
+
+
+def _add_missing_columns(conn) -> None:
+    """Простая авто-миграция: новые колонки добавляются в существующую базу при обновлении бота."""
+    insp = inspect(conn)
+    for table in Base.metadata.sorted_tables:
+        if not insp.has_table(table.name):
+            continue
+        existing = {c["name"] for c in insp.get_columns(table.name)}
+        for col in table.columns:
+            if col.name in existing:
+                continue
+            col_type = col.type.compile(dialect=conn.dialect)
+            default = ""
+            if col.default is not None and getattr(col.default, "is_scalar", False):
+                val = col.default.arg
+                if isinstance(val, bool):
+                    val = int(val)
+                default = f" DEFAULT {val!r}" if isinstance(val, str) else f" DEFAULT {val}"
+            conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col_type}{default}'))
 
 
 def session():

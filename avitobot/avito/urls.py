@@ -176,3 +176,81 @@ def suggest_search_name(url: str) -> str:
             parts.append(city)
     name = " · ".join(parts) or "Поиск"
     return name[:60]
+
+
+# ---------------------------------------------------------------- конструктор выдачи
+
+# Категории для мастера: (название на кнопке, часть адреса)
+CATEGORIES: list[tuple[str, str]] = [
+    ("🌐 Все категории", ""), ("📱 Телефоны", "telefony"), ("💻 Ноутбуки", "noutbuki"),
+    ("📲 Планшеты", "planshety_i_elektronnye_knigi"), ("🖥 Комплектующие ПК", "tovary_dlya_kompyutera"),
+    ("🎮 Игры и приставки", "igry_pristavki_i_programmy"), ("🎧 Аудио и видео", "audio_i_video"),
+    ("📷 Фототехника", "fototehnika"), ("🚗 Автомобили", "avtomobili"), ("🏍 Мототехника", "mototsikly_i_mototehnika"),
+    ("🔧 Запчасти", "zapchasti_i_aksessuary"), ("🏢 Квартиры", "kvartiry"), ("🏡 Дома и дачи", "doma_dachi_kottedzhi"),
+    ("👕 Одежда и обувь", "odezhda_obuv_aksessuary"), ("🧸 Детские товары", "tovary_dlya_detey_i_igrushki"),
+    ("🛋 Мебель", "mebel_i_interer"), ("🧺 Бытовая техника", "bytovaya_tehnika"),
+    ("🛠 Ремонт и стройка", "remont_i_stroitelstvo"), ("🚲 Велосипеды", "velosipedy"), ("⚽ Спорт и отдых", "sport_i_otdyh"),
+    ("🐶 Собаки", "sobaki"), ("🐱 Кошки", "koshki"), ("⌚ Часы и украшения", "chasy_i_ukrasheniya"),
+]
+CATEGORY_TITLE = {slug: name for name, slug in CATEGORIES}
+
+# Города для мастера: (название, часть адреса на Авито)
+POPULAR_CITIES: list[tuple[str, str]] = [
+    ("Москва", "moskva"), ("Санкт-Петербург", "sankt-peterburg"), ("Московская обл.", "moskovskaya_oblast"),
+    ("Новосибирск", "novosibirsk"), ("Екатеринбург", "ekaterinburg"), ("Казань", "kazan"),
+    ("Нижний Новгород", "nizhniy_novgorod"), ("Краснодар", "krasnodar"), ("Самара", "samara"),
+    ("Ростов-на-Дону", "rostov-na-donu"), ("Уфа", "ufa"), ("Челябинск", "chelyabinsk"), ("Омск", "omsk"),
+    ("Пермь", "perm"), ("Воронеж", "voronezh"), ("Волгоград", "volgograd"), ("Красноярск", "krasnoyarsk"),
+    ("Тюмень", "tyumen"), ("Владивосток", "vladivostok"), ("Иркутск", "irkutsk"),
+]
+ALL_RUSSIA = "all"
+
+_TRANSLIT = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+                     ["a", "b", "v", "g", "d", "e", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s",
+                      "t", "u", "f", "h", "ts", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya"], strict=True))
+
+
+def city_slug(name: str) -> str:
+    """Название города → часть адреса Авито («Нижний Новгород» → nizhniy_novgorod)."""
+    t = name.strip().lower().replace("ё", "е")
+    for title, slug in POPULAR_CITIES:
+        if title.lower() == t:
+            return slug
+    for slug, title in _CITIES.items():
+        if title.lower() == t:
+            return slug
+    t = re.sub(r"ий\b", "iy", t)
+    t = re.sub(r"ый\b", "yy", t)
+    out = "".join(_TRANSLIT.get(ch, ch) for ch in t)
+    out = re.sub(r"\s+", "_", out)
+    return re.sub(r"[^a-z0-9_\-]", "", out)
+
+
+def city_title(slug: str) -> str:
+    if slug == ALL_RUSSIA:
+        return "Вся Россия"
+    for title, s in POPULAR_CITIES:
+        if s == slug:
+            return title
+    return _CITIES.get(slug, slug.replace("_", " ").replace("-", " ").title())
+
+
+def build_search_url(city: str = ALL_RUSSIA, category: str = "", query: str = "", price_min: int | None = None,
+                     price_max: int | None = None, delivery: bool = False, private: bool = False,
+                     title_only: bool = False) -> str:
+    path = "/" + (city or ALL_RUSSIA) + (f"/{category}" if category else "")
+    params: list[tuple[str, str]] = []
+    if query:
+        params.append(("q", query))
+    if price_min:
+        params.append(("pmin", str(price_min)))
+    if price_max:
+        params.append(("pmax", str(price_max)))
+    if delivery:
+        params.append(("d", "1"))
+    if private:
+        params.append(("user", "1"))
+    if title_only and query:
+        params.append(("bt", "1"))
+    params.append(("s", SORT_BY_DATE))
+    return urlunparse(("https", "www.avito.ru", path, "", urlencode(params), ""))

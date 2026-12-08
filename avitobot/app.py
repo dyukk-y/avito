@@ -18,13 +18,14 @@ from .bot.middlewares import AccessMiddleware
 from .config import Settings, settings
 from .db.session import close_db, init_db
 from .monitor.service import Monitor
+from .runtime import Runtime
 
 log = logging.getLogger("avitobot")
 
 COMMANDS = [
     BotCommand(command="start", description="Меню и помощь"),
-    BotCommand(command="searches", description="Мои поиски"),
-    BotCommand(command="new", description="Новый поиск"),
+    BotCommand(command="searches", description="Мои отслеживания"),
+    BotCommand(command="new", description="Новое отслеживание"),
     BotCommand(command="favorites", description="Избранное"),
     BotCommand(command="settings", description="Настройки"),
     BotCommand(command="status", description="Статус мониторинга"),
@@ -32,14 +33,16 @@ COMMANDS = [
 ]
 
 
-def build_dispatcher(cfg: Settings, monitor: Monitor) -> Dispatcher:
+def build_dispatcher(cfg: Settings, monitor: Monitor, rt: Runtime | None = None) -> Dispatcher:
+    rt = rt or Runtime(cfg)
     dp = Dispatcher(storage=MemoryStorage())
-    access = AccessMiddleware(cfg)
+    access = AccessMiddleware(rt)
     dp.message.outer_middleware(access)
     dp.callback_query.outer_middleware(access)
     dp.include_router(build_router())
     dp["settings"] = cfg
     dp["monitor"] = monitor
+    dp["rt"] = rt
 
     @dp.errors()
     async def on_error(event: ErrorEvent) -> bool:
@@ -57,6 +60,16 @@ def build_dispatcher(cfg: Settings, monitor: Monitor) -> Dispatcher:
     return dp
 
 
+def _find_chromium() -> str | None:
+    """Ищет установленный Chromium, чтобы браузерный режим работал без настройки."""
+    import shutil
+    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
 async def run(cfg: Settings = settings) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("aiogram.event").setLevel(logging.WARNING)
@@ -64,15 +77,21 @@ async def run(cfg: Settings = settings) -> None:
         raise SystemExit("Не задан BOT_TOKEN (переменная окружения или файл .env)")
 
     await init_db(cfg.database_url)
+    rt = Runtime(cfg)
+    await rt.load()
     session = AiohttpSession(proxy=cfg.BOT_PROXY) if cfg.BOT_PROXY else None
     bot = Bot(cfg.BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    fetcher = Fetcher(cfg.proxies, cfg.FETCH_MODE, cfg.REQUEST_GAP, cfg.CHROMIUM_PATH or None, cfg.BROWSER_HEADLESS)
+    fetcher = Fetcher(rt.proxies, rt.fetch_mode, cfg.REQUEST_GAP, cfg.CHROMIUM_PATH or _find_chromium(),
+                      cfg.BROWSER_HEADLESS)
+    rt.on_proxies_changed = fetcher.set_proxies
+    rt.on_mode_changed = fetcher.set_mode
     monitor = Monitor(bot, fetcher, cfg)
-    dp = build_dispatcher(cfg, monitor)
+    dp = build_dispatcher(cfg, monitor, rt)
 
     me = await bot.get_me()
-    log.info("Бот @%s: режим %s, прокси %d, загрузка %s, база %s", me.username,
-             "закрытый" if cfg.is_private else "открытый", len(cfg.proxies), fetcher.mode, cfg.database_url)
+    owner = f"владелец {rt.owner_id}" if rt.owner_id else "владелец появится, когда кто-то первым напишет /start"
+    log.info("Бот @%s запущен: %s, доступ %s, прокси %d, загрузка %s, база %s", me.username, owner,
+             "закрытый" if rt.is_private else "открытый", len(rt.proxies), fetcher.mode, cfg.database_url)
     try:
         await bot.set_my_commands(COMMANDS)
     except Exception:

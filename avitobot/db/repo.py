@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete, func, select, update
 
 from ..avito.parser import Listing
-from .models import Favorite, Hidden, Item, Pending, Search, Template, User
+from .models import KV, Favorite, Hidden, Item, Pending, Search, Template, User
 from .session import session
 
 
@@ -82,9 +82,11 @@ async def count_searches(user_id: int) -> int:
                               .where(Search.user_id == user_id, Search.kind == "search")) or 0
 
 
-async def create_search(user_id: int, name: str, url: str, interval: int) -> Search:
+async def create_search(user_id: int, name: str, url: str, interval: int, site: str = "avito", spec: str = "",
+                        **fields) -> Search:
     async with session() as s:
-        search = Search(user_id=user_id, name=name, url=url, interval=interval, next_check_at=utcnow())
+        search = Search(user_id=user_id, name=name, url=url, interval=interval, next_check_at=utcnow(), site=site,
+                        spec=spec, **fields)
         s.add(search)
         await s.commit()
         return search
@@ -171,7 +173,7 @@ def _item_from_listing(search_id: int, l: Listing, notified: bool) -> Item:
     return Item(search_id=search_id, item_id=l.item_id, title=l.title[:255], url=l.url, price=l.price,
                 first_price=l.price, description=l.description, address=l.address[:255],
                 date_text=l.date_text[:64], image_url=l.image_url, seller=l.seller[:128],
-                seller_type=l.seller_type[:40], seller_rating=l.seller_rating[:20],
+                seller_type=l.seller_type[:40], seller_rating=l.seller_rating[:20], specs=l.specs[:300],
                 params=json.dumps(l.params, ensure_ascii=False) if l.params else "", is_full=l.is_full,
                 has_delivery=l.has_delivery, notified=notified, first_seen=utcnow(), last_seen=utcnow())
 
@@ -185,7 +187,8 @@ def item_to_listing(item: Item) -> Listing:
                    description=item.description or "", address=item.address or "", date_text=item.date_text or "",
                    image_url=item.image_url, seller=item.seller or "", seller_type=item.seller_type or "",
                    seller_rating=item.seller_rating or "", has_delivery=item.has_delivery, params=params,
-                   is_full=item.is_full)
+                   is_full=item.is_full, specs=item.specs or "",
+                   site="drom" if item.item_id.startswith("d") else "avito")
 
 
 async def save_full_item(item_pk: int, l: Listing) -> None:
@@ -203,6 +206,8 @@ async def save_full_item(item_pk: int, l: Listing) -> None:
         values["image_url"] = l.image_url
     if l.date_text:
         values["date_text"] = l.date_text[:64]
+    if l.specs:
+        values["specs"] = l.specs[:300]
     async with session() as s:
         await s.execute(update(Item).where(Item.id == item_pk).values(**values))
         await s.commit()
@@ -353,3 +358,46 @@ async def pop_pending(user_id: int) -> list[tuple[Pending, Item, Search]]:
         await s.execute(delete(Pending).where(Pending.user_id == user_id))
         await s.commit()
         return [(p, i, se) for p, i, se in rows]
+
+
+# --------------------------------------------------------------- настройки бота (key-value)
+
+async def kv_all() -> dict[str, str]:
+    async with session() as s:
+        return {row.key: row.value for row in await s.scalars(select(KV))}
+
+
+async def kv_set(key: str, value: str) -> None:
+    async with session() as s:
+        row = await s.get(KV, key)
+        if row is None:
+            s.add(KV(key=key, value=value))
+        else:
+            row.value = value
+        await s.commit()
+
+
+# --------------------------------------------------------------- аналитика поиска
+
+async def search_items(search_id: int, limit: int = 10, order: str = "new") -> list[Item]:
+    async with session() as s:
+        q = select(Item).where(Item.search_id == search_id)
+        if order == "cheap":
+            q = q.where(Item.price.is_not(None), Item.last_seen >= utcnow() - timedelta(days=2)).order_by(Item.price)
+        else:
+            q = q.order_by(Item.first_seen.desc(), Item.id.desc())
+        return list(await s.scalars(q.limit(limit)))
+
+
+async def new_per_day(search_id: int, days: int = 7) -> list[int]:
+    """Сколько новых объявлений появлялось по дням (последние N дней, по возрастанию даты)."""
+    start = utcnow().replace(hour=0, minute=0, second=0) - timedelta(days=days - 1)
+    async with session() as s:
+        rows = await s.scalars(select(Item.first_seen).where(Item.search_id == search_id, Item.first_seen >= start,
+                                                             Item.notified.is_(True)))
+        counts = [0] * days
+        for dt in rows:
+            idx = (dt.date() - start.date()).days
+            if 0 <= idx < days:
+                counts[idx] += 1
+        return counts
