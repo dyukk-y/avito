@@ -25,6 +25,7 @@ async def init_db(url: str) -> async_sessionmaker:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_add_missing_columns)
+        await conn.run_sync(_add_missing_indexes)
     SessionFactory = async_sessionmaker(engine, expire_on_commit=False)
     return SessionFactory
 
@@ -47,6 +48,13 @@ def _add_missing_columns(conn) -> None:
                     val = int(val)
                 default = f" DEFAULT {val!r}" if isinstance(val, str) else f" DEFAULT {val}"
             conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col_type}{default}'))
+
+
+def _add_missing_indexes(conn) -> None:
+    """Индексы для колонок, добавленных авто-миграцией (create_all не трогает уже существующие таблицы)."""
+    for table in Base.metadata.sorted_tables:
+        for index in table.indexes:
+            index.create(conn, checkfirst=True)
 
 
 def session():

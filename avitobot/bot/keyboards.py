@@ -29,7 +29,7 @@ def main_menu() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_LINK), KeyboardButton(text=BTN_FAV)],
             [KeyboardButton(text=BTN_SETTINGS), KeyboardButton(text=BTN_STATUS), KeyboardButton(text=BTN_HELP)],
         ],
-        resize_keyboard=True, is_persistent=True, input_field_placeholder="Пришлите ссылку на Авито…",
+        resize_keyboard=True, is_persistent=True, input_field_placeholder="Ссылка с Авито/Дрома или кнопка меню…",
     )
 
 

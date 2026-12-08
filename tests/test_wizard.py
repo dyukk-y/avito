@@ -295,5 +295,5 @@ async def test_auto_migration_adds_new_columns(tmp_path):
     site = con.execute("SELECT site, silent FROM searches").fetchone()
     con.close()
     await db_session.close_db()
-    assert {"site", "spec", "car_filters", "silent"} <= cols
+    assert {"site", "spec", "car_filters", "silent", "junk", "junk_total"} <= cols
     assert site == ("avito", 0)

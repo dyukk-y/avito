@@ -24,7 +24,15 @@ DRIVE = {
     "rear": ("Задний", re.compile(r"задн|\brwd\b", re.I)),
     "4wd": ("Полный", re.compile(r"полн|\b4wd\b|\bawd\b|4x4|4х4", re.I)),
 }
-DAMAGED_RE = re.compile(r"битый|битая|не на ходу|после дтп|требует ремонта|на запчасти|утоплен|после пожара", re.I)
+DAMAGED_RE = re.compile(r"\bбит(ый|ая|ое)\b|не\s+на\s+ходу|после\s+дтп|требует\s+(ремонта|вложений)|на\s+запчаст|"
+                        r"утоплен|после\s+пожара|под\s+восстановлени|не\s+заводится", re.I)
+# Отрицания, которые частники пишут постоянно: «не битая», «вложений не требует», «без ДТП»
+NOT_DAMAGED_RE = re.compile(r"\bне\s+бит(ый|ая|ое)\b|\bне\s+требует\s+(ремонта|вложений)|\bвложений\s+не\s+требует|"
+                            r"\bбез\s+дтп\b|\bне\s+был\w*\s+(в\s+дтп|после\s+дтп)", re.I)
+
+
+def is_damaged(text: str) -> bool:
+    return bool(DAMAGED_RE.search(NOT_DAMAGED_RE.sub(" ", text)))
 _YEAR_RE = re.compile(r"(?:,\s*|\b)((?:19[89]|20[0-3])\d)\b")
 _KM_RE = re.compile(r"(\d[\d\s ]*(?:[.,]\d)?)\s*(тыс\.?)?\s*км\b", re.I)
 
@@ -64,7 +72,7 @@ def car_facts(l: Listing) -> CarFacts:
     f.gearbox = _match(GEARBOX, text)
     f.fuel = _match(FUEL, text)
     f.drive = _match(DRIVE, text)
-    f.damaged = bool(DAMAGED_RE.search(f"{text} {l.description}"))
+    f.damaged = is_damaged(f"{text} {l.description}")
     f.is_new = bool(re.search(r"\bнов(ый|ая|ое)\b|без пробега", text, re.I))
     return f
 

@@ -13,7 +13,7 @@ from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 
 from .. import sites
 from ..analysis.cars import passes_car_filters
-from ..analysis.junk import JunkContext, fingerprint, junk_reason
+from ..analysis.junk import JunkContext, fingerprint, junk_reason, query_tokens, relevance_miss
 from ..analysis.price import PriceStats, compute_stats
 from ..analysis.text import analyze
 from ..avito.fetcher import Fetcher
@@ -22,7 +22,7 @@ from ..bot.cards import card_keyboard, card_text, money
 from ..config import Settings
 from ..db import repo
 from ..db.models import Item, Search, User
-from ..prefs import search_is_auto, search_query, search_rules, site_prefs
+from ..prefs import dump_rules, search_is_auto, search_query, search_rules, site_prefs
 from .filters import parse_words, passes
 
 log = logging.getLogger(__name__)
@@ -48,6 +48,7 @@ class CheckResult:
     price_drops: int = 0
     error: str = ""
     first_run: bool = False
+    notes: list[str] = field(default_factory=list)
 
 
 class Monitor:
@@ -181,6 +182,10 @@ class Monitor:
             if not listings:
                 text += ("\n\n⚠️ В выдаче не нашлось ни одного объявления. Если на сайте они есть — "
                          "возможно, сайт показал проверку. Бот попробует снова.")
+            note = await self._relevance_guard(search, user, listings)
+            if note:
+                result.notes.append(note)
+                text += f"\n\n{note}"
             if not quiet:
                 await self._send_text(search.user_id, text)
             return result
@@ -268,6 +273,20 @@ class Monitor:
             log.info("Поиск %s «%s»: новых %d, отправлено %d, снижений цены %d, отсеяно %s",
                      search.id, search.name, len(to_notify), result.sent, result.price_drops, result.skipped)
         return result
+
+    async def _relevance_guard(self, search: Search, user: User, listings: list[Listing]) -> str:
+        """Если названия в выдаче почти не содержат слов запроса (синонимы, другое написание),
+        правило «не по запросу» отсеяло бы всё подряд — выключаем его для этого отслеживания."""
+        rules = search_rules(search, user, self.settings)
+        tokens = query_tokens(search_query(search))
+        if "relevance" not in rules or not tokens or len(listings) < 5:
+            return ""
+        misses = sum(1 for l in listings if relevance_miss(f"{l.title} {l.specs}", tokens))
+        if misses / len(listings) <= 0.6:
+            return ""
+        await repo.update_search(search.id, junk=dump_rules(rules - {"relevance"}))
+        return ("🎯 В названиях объявлений этой выдачи редко встречаются слова вашего запроса, поэтому правило "
+                "«не по запросу» для этого отслеживания выключено — иначе оно отсеяло бы почти всё.")
 
     def _skip_reason(self, l: Listing, search: Search, include: list[str], exclude: list[str], hidden: set[str],
                      stats: PriceStats | None, max_age: timedelta, car_flt: dict | None = None) -> str:

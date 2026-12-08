@@ -70,6 +70,22 @@ def _find_chromium() -> str | None:
     return None
 
 
+async def _connect(bot: Bot):
+    """Проверка токена и связи с Telegram. Сеть может «моргнуть» — пробуем снова, неверный токен — сразу ясно."""
+    from aiogram.exceptions import TelegramNetworkError, TelegramServerError, TelegramUnauthorizedError
+    delay = 5
+    while True:
+        try:
+            return await bot.get_me()
+        except TelegramUnauthorizedError:
+            raise SystemExit("Telegram не принял BOT_TOKEN: проверьте токен у @BotFather") from None
+        except (TelegramNetworkError, TelegramServerError, OSError, asyncio.TimeoutError) as exc:
+            log.warning("Нет связи с Telegram (%s) — повтор через %d с. Если так и будет: BOT_PROXY или BOT_API_URL",
+                        exc, delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 120)
+
+
 async def run(cfg: Settings = settings) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("aiogram.event").setLevel(logging.WARNING)
@@ -79,7 +95,11 @@ async def run(cfg: Settings = settings) -> None:
     await init_db(cfg.database_url)
     rt = Runtime(cfg)
     await rt.load()
-    session = AiohttpSession(proxy=cfg.BOT_PROXY) if cfg.BOT_PROXY else None
+    session = None
+    if cfg.BOT_PROXY or cfg.BOT_API_URL:
+        from aiogram.client.telegram import TelegramAPIServer
+        api = TelegramAPIServer.from_base(cfg.BOT_API_URL.rstrip("/")) if cfg.BOT_API_URL else None
+        session = AiohttpSession(proxy=cfg.BOT_PROXY or None, **({"api": api} if api else {}))
     bot = Bot(cfg.BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     fetcher = Fetcher(rt.proxies, rt.fetch_mode, cfg.REQUEST_GAP, cfg.CHROMIUM_PATH or _find_chromium(),
                       cfg.BROWSER_HEADLESS)
@@ -88,7 +108,13 @@ async def run(cfg: Settings = settings) -> None:
     monitor = Monitor(bot, fetcher, cfg)
     dp = build_dispatcher(cfg, monitor, rt)
 
-    me = await bot.get_me()
+    try:
+        me = await _connect(bot)
+    except BaseException:
+        await fetcher.close()
+        await bot.session.close()
+        await close_db()
+        raise
     owner = f"владелец {rt.owner_id}" if rt.owner_id else "владелец появится, когда кто-то первым напишет /start"
     log.info("Бот @%s запущен: %s, доступ закрытый, прокси %d, загрузка %s, база %s", me.username, owner,
              len(rt.proxies), fetcher.mode, cfg.database_url)

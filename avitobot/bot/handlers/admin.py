@@ -174,8 +174,7 @@ async def cb_admin(cb: CallbackQuery, callback_data: AdmCB, is_admin: bool, rt: 
             checks = await asyncio.gather(*(monitor.fetcher.test_proxy(p) for p in rt.proxies or [None]),
                                           return_exceptions=True)
             for i, r in enumerate(checks):
-                results[i] = f"{'✅' if not isinstance(r, Exception) and r[0] else '❌'} " + (
-                    r[1] if not isinstance(r, Exception) else str(r)[:60])
+                results[i] = "— " + (r[1] if not isinstance(r, BaseException) else f"❌ {str(r)[:60]}")
         text, kb = _proxies_view(rt, results)
         await _edit(cb, text, kb)
         if a != "pxtest":

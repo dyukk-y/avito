@@ -80,6 +80,20 @@ RED_FLAGS: list[tuple[re.Pattern, str]] = [
     (_rx(r"на запчаст", r"не включается", r"утопл", r"после воды", r"залит"), "Товар неисправен / на запчасти"),
 ]
 
+# Для автомобилей (Дром и авто на Авито) — свои тревожные признаки
+AUTO_FLAGS: list[tuple[re.Pattern, str]] = [
+    (_rx(r"дубликат\w*\s+птс", r"птс\s*[-—:]?\s*дубликат", r"\bдубликат\b"),
+     "ПТС — дубликат: спросите причину и сверьте историю владельцев"),
+    (_rx(r"без\s+(птс|документ)", r"документ\w*\s+(утерян|нет)", r"нет\s+птс"), "Без документов — поставить на учёт будет сложно"),
+    (_rx(r"\bзалог", r"\bкредит\w*\s+(не\s+)?(закрыт|погашен)", r"\bв\s+кредите\b"),
+     "Упоминается залог/кредит — проверьте авто в реестре залогов (reestr-zalogov.ru)"),
+    (_rx(r"не\s+растамож", r"без\s+растаможк"), "Не растаможен — дополнительные расходы и риски"),
+    (_rx(r"\bзапрет\w*\s+на\s+рег", r"\bарест"), "Есть ограничения на регистрацию — проверьте на сайте ГИБДД"),
+    (_rx(r"скрутк", r"смотан\w*\s+пробег", r"пробег\s+не\s+родн"), "Пробег мог быть скручен — сверьте с историей ТО"),
+    (_rx(r"\bпродаю\s+(за|для)\s+(друга|знаком|родствен)", r"не\s+мой\s+автомобил", r"по\s+доверенност"),
+     "Продаёт не собственник — сделку оформляйте только с владельцем по ПТС"),
+]
+
 
 @dataclass
 class Analysis:
@@ -147,9 +161,19 @@ def analyze(listing: Listing, search_url: str | None = None, median_price: int |
                 break
     a.is_new = a.condition.startswith("нов")
 
+    drom = listing.site == "drom"
     for rx, why in RED_FLAGS:
-        if rx.search(text):
-            a.flags.append(why)
+        if not rx.search(text):
+            continue
+        if drom and why.startswith("Зовёт общаться"):
+            continue  # на Дроме звонить и писать в мессенджеры — норма
+        if drom and why.startswith("Просит предоплату"):
+            why = "Просит предоплату или «бронь» — не переводите деньги до осмотра машины и проверки документов"
+        a.flags.append(why)
+    if category == "auto":
+        for rx, why in AUTO_FLAGS:
+            if rx.search(text) and why not in a.flags:
+                a.flags.append(why)
     if median_price and listing.price and listing.price < median_price * 0.45:
         a.flags.append("Цена более чем вдвое ниже обычной по этому поиску — будьте осторожны")
     if not listing.description and listing.is_full:

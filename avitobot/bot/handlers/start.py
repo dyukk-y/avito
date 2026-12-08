@@ -112,7 +112,8 @@ async def cmd_status(message: Message, user: User, monitor: Monitor, is_admin: b
         lines.append(f"Запросы: {f.stats['requests']} (ок {f.stats['ok']}, блок {f.stats['blocked']}, "
                      f"ошибок {f.stats['errors']}, браузер {f.stats['browser']}, кэш {f.stats['cache']})")
         lines.append(f"Режим загрузки: {f.mode}; отправлено карточек: {monitor.total_sent}")
-        lines.extend("   " + escape(x) for x in f.pool.summary())
+        summary = f.pool_summary() if hasattr(f, "pool_summary") else f.pool.summary()
+        lines.extend("   " + escape(x) for x in summary)
         if f.last_error:
             lines.append(f"Последняя ошибка: {escape(f.last_error[:200])}")
     await message.answer("\n".join(lines))

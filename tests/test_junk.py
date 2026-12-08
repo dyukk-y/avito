@@ -204,3 +204,52 @@ async def test_profile_screens_through_bot(env):  # noqa: F811
     s.clear()
     await send(cb_update(f"se:skipped:{search.id}:0"))
     assert "ничего не отсеяно" in s.texts()[-1]
+
+
+def test_no_false_positives_on_typical_private_ads():
+    """Типичные фразы частников не должны считаться шлаком даже на строгом уровне."""
+    av = J.JunkContext(site="avito", query="iphone 13", median=50000)
+    for title, desc in [
+        ("iPhone 13 + чехол и стекло в подарок", "Продаю свой, покупал в магазине М.Видео, есть чек"),
+        ("iPhone 13 128 ГБ", "Брал в кредит, кредит закрыт. Возможен обмен на Android"),
+        ("Apple iPhone13 128gb", "Гарантия до марта, всё работает"),
+        ("Айфон 13 синий", "Отправлю Авито Доставкой"),
+    ]:
+        assert J.junk_reason(L(title, desc=desc), AV, av) == "", title
+    assert J.junk_reason(L("Sony PlayStation 5 Slim"), AV, J.JunkContext(query="ps5")) == ""
+    assert J.junk_reason(L("RTX3060 12gb Palit"), AV, J.JunkContext(query="rtx 3060")) == ""
+    assert J.junk_reason(L("Кроссовки Nike Air Max"), AV, J.JunkContext(query="кросовки nike")) == ""   # опечатка
+    assert J.junk_reason(L("iPhone 13 на запчасти"), AV, av) == "аксессуар/запчасть, а не сам товар"
+
+    dr = J.JunkContext(site="drom", median=2_000_000)
+    car = dict(site="drom", specs="2.5 л, бензин, АКПП, 90 тыс. км")
+    for desc in ["Машина не битая, не крашеная. Вложений не требует.",
+                 "Обслуживалась у официального дилера, вся история ТО.",
+                 "Брал в кредит, кредит закрыт, ПТС оригинал.",
+                 "Пишите в WhatsApp или звоните.",
+                 "Машина из Японии, в РФ с 2018 года, один хозяин."]:
+        assert J.junk_reason(L("Toyota Camry, 2018", 2_000_000, desc, **car), DR, dr) == "", desc
+    assert J.junk_reason(L("Toyota Camry, 2018", 2_000_000, "Битая, требует ремонта", **car), DR, dr) == "битый / не на ходу"
+    assert J.junk_reason(L("Toyota Camry, 2018", 2_000_000, "Автосалон «Мир авто», кредит от 4%", **car), DR, dr) \
+        == "автосалон / кредит"
+
+
+def test_car_filter_not_damaged_phrases():
+    from avitobot.analysis.cars import car_facts
+    assert not car_facts(L("Kia Rio, 2017", desc="Не битая, не крашеная, вложений не требует", site="drom")).damaged
+    assert car_facts(L("Kia Rio, 2017", desc="Битая, не на ходу", site="drom")).damaged
+
+
+async def test_relevance_guard_turns_rule_off_for_odd_queries(db, bot, fake_session, fetcher, cfg):
+    url = "https://www.avito.ru/moskva/telefony?q=яблочный+смартфон&s=104"
+    monitor, sid = await _monitor_setup(cfg, bot, fetcher, url=url)
+    fetcher.pages[url] = search_page([card(str(i), f"iPhone {10 + i}", 30000 + i) for i in range(1, 7)])
+    res = await monitor.check(await repo.get_search(sid))
+    assert res.first_run and res.notes and "выключено" in res.notes[0]
+    rules = P.parse_rules((await repo.get_search(sid)).junk)
+    assert rules is not None and "relevance" not in rules and "scam" in rules
+    # обычный запрос — правило остаётся
+    monitor2, sid2 = await _monitor_setup(cfg, bot, fetcher)
+    fetcher.pages[URL] = search_page([card(str(i), f"iPhone 13 {i}", 30000 + i) for i in range(10, 16)])
+    res = await monitor2.check(await repo.get_search(sid2))
+    assert not res.notes and (await repo.get_search(sid2)).junk == ""

@@ -3,9 +3,10 @@ import pytest
 from avitobot.avito.fetcher import Fetcher, FetchResult, ProxyPool
 from avitobot.avito.parser import BlockedError
 
-from .fixtures import BLOCK_PAGE, card, search_page
+from .fixtures import BLOCK_PAGE, card, drom_card, drom_page, search_page
 
 OK = search_page([card("1", "iPhone", 100)])
+DROM_OK = drom_page([drom_card("50000001", "Kia Rio, 2017", 900_000, ["1.6 л"])])
 
 
 def make(mode="auto", proxies=None, http=None, browser=None):
@@ -73,3 +74,39 @@ async def test_404_is_lookup_error():
 def test_pool_without_proxies_is_direct():
     pool = ProxyPool.from_list([])
     assert pool.acquire().url is None
+
+
+async def test_sites_have_separate_proxy_state():
+    """Прокси, заблокированный Авито, продолжает работать с Дромом."""
+    def http(proxy):
+        return FetchResult(BLOCK_PAGE if proxy == "http://a:1" else OK, 200, "http")
+    f, calls = make(mode="http", proxies=["http://a:1", "http://b:2"], http=http)
+    assert await f.get("https://www.avito.ru/moskva") == OK      # a заблокирован на Авито
+    calls.clear()
+
+    def http_drom(proxy):
+        return FetchResult(DROM_OK, 200, "http")
+    f.http.fetch = lambda url, proxy: _rec(calls, proxy, http_drom(proxy))
+    assert await f.get("https://auto.drom.ru/toyota/") == DROM_OK
+    assert calls == [("http", "http://a:1")]                      # на Дроме «a» по-прежнему в строю
+    assert any("⏳" in line for line in f.pool_summary()) and any(line.startswith("Дром") for line in f.pool_summary())
+
+
+async def _rec(calls, proxy, result):
+    calls.append(("http", proxy))
+    return result
+
+
+def test_detect_block_is_content_aware():
+    from avitobot.avito.parser import detect_block
+    normal = search_page([card("1", "iPhone", 100)]).replace("<head>", "<head><script src='/smartcaptcha.js'></script>")
+    assert detect_block(normal, 200) is None                      # нормальная выдача со скриптом капчи
+    assert detect_block(BLOCK_PAGE, 200)
+    assert detect_block("<html><body>Пройдите проверку: captcha</body></html>", 200) == "Капча"
+    assert detect_block(normal, 429) == "HTTP 429"
+
+
+async def test_proxy_check_reports_both_sites():
+    f, _ = make(http=lambda proxy: FetchResult(OK, 200, "http"))
+    ok, note = await f.test_proxy(None)
+    assert ok and "Авито ✅" in note and "Дром ✅" in note

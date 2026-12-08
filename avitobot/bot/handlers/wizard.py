@@ -514,8 +514,10 @@ async def _save(message: Message, state: FSMContext, d: dict, user: User, rt: Ru
 
     search = await repo.get_search(search.id)
     junk = P.junk_label(search, user, rt.settings)
-    await message.answer(await first_result_text(search, res.ok, res.error, res.total, junk), reply_markup=main_menu(),
-                         link_preview_options=NO_PREVIEW)
+    text = await first_result_text(search, res.ok, res.error, res.total, junk)
+    if res.notes:
+        text += "\n\n" + "\n".join(escape(n) for n in res.notes)
+    await message.answer(text, reply_markup=main_menu(), link_preview_options=NO_PREVIEW)
     await search_card_message(message, search)
 
 

@@ -131,3 +131,18 @@ def test_filters():
     assert not passes(l, None, None, parse_words("samsung"), [])[0]
     ok, why = passes(l, None, None, [], parse_words("копия, разбит"))
     assert not ok and "разбит" in why
+
+
+def test_auto_flags_and_site_specific_hints():
+    from avitobot.analysis.text import analyze
+    from avitobot.avito.parser import Listing
+    car = Listing(item_id="d1", title="Toyota Camry, 2016", url="https://auto.drom.ru/x/1.html", site="drom",
+                  description="Дубликат ПТС, машина в залоге у банка, пишите в WhatsApp. Предоплата за бронь.")
+    flags = analyze(car).flags
+    assert any("дубликат" in f for f in flags) and any("реестре залогов" in f for f in flags)
+    assert not any("вне Авито" in f for f in flags)            # на Дроме мессенджеры — норма
+    assert any("до осмотра машины" in f for f in flags)
+    phone = Listing(item_id="1", title="iPhone 13", url="https://www.avito.ru/moskva/telefony/iphone_1",
+                    description="Пишите в WhatsApp, предоплата")
+    pf = analyze(phone).flags
+    assert any("вне Авито" in f for f in pf) and any("Авито Доставку" in f for f in pf)

@@ -122,13 +122,21 @@ def parse_age(date_text: str | None, now: datetime | None = None) -> timedelta |
     return None
 
 
+# Признаки нормальной страницы: если они есть, слово «captcha» где-то в скриптах — не блокировка
+CONTENT_MARKERS = ('data-marker="item"', 'data-marker="item-view', 'data-ftid="bulls-list_bull"',
+                   'data-ftid="bull_title"', 'data-marker="catalog-serp"', '"@type":"product"', '"@type": "product"')
+
+
 def detect_block(html: str | None, status: int | None = None) -> str | None:
     """Причина блокировки или None, если страница нормальная."""
     if status in (403, 429):
         return f"HTTP {status}"
     if not html:
         return "пустой ответ"
-    head = html[:20000].lower()
+    low = html.lower()
+    if any(m in low for m in CONTENT_MARKERS):
+        return None
+    head = low[:20000]
     markers = (
         ("доступ ограничен", "Доступ ограничен: проблема с IP"),
         ("проблема с ip", "Доступ ограничен: проблема с IP"),

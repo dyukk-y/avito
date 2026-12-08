@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     PROXIES: str = ""
     # Прокси для Telegram API (если Telegram заблокирован у хостера)
     BOT_PROXY: str = ""
+    # Свой адрес Bot API (локальный telegram-bot-api или зеркало), например http://localhost:8081
+    BOT_API_URL: str = ""
 
     # http — быстрые запросы с отпечатком Chrome (мало памяти);
     # browser — настоящий Chromium (Playwright); auto — http, а при блокировке браузер.

@@ -1,9 +1,12 @@
-"""Загрузка страниц Авито.
+"""Загрузка страниц Авито и Дрома.
 
 * HttpFetcher — curl_cffi с TLS-отпечатком настоящего Chrome: ~30 МБ памяти вместо ~400 МБ у браузера.
 * BrowserFetcher — Chromium через Playwright (необязательная зависимость), когда http блокируют.
 * ProxyPool — ротация прокси с «остыванием» заблокированных адресов.
 * Fetcher — общий фасад: пауза между запросами, кэш одинаковых ссылок, авто-переключение на браузер.
+
+У Авито и Дрома раздельные очереди и раздельное состояние прокси: блокировка прокси на Авито не мешает
+ему работать с Дромом, а частые проверки Дрома не замедляют Авито.
 """
 from __future__ import annotations
 
@@ -15,6 +18,16 @@ from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 from .parser import BlockedError, detect_block
+
+SITES = ("avito", "drom")
+TEST_URLS = {"avito": "https://www.avito.ru/", "drom": "https://auto.drom.ru/"}
+WAIT_SELECTOR = ('[data-marker="item"], [data-marker="item-view/title-info"], [data-ftid="bulls-list_bull"], '
+                 '[data-ftid="bull_title"], h1')
+
+
+def site_key(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    return "drom" if host == "drom.ru" or host.endswith(".drom.ru") else "avito"
 
 log = logging.getLogger(__name__)
 
@@ -207,7 +220,7 @@ class BrowserFetcher:
             await page.route("**/*", block_heavy)
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=40000)
             try:
-                await page.wait_for_selector('[data-marker="item"], [data-marker="item-view/title-info"], h1', timeout=12000)
+                await page.wait_for_selector(WAIT_SELECTOR, timeout=12000)
             except Exception:
                 await page.wait_for_timeout(2500)
             html = await page.content()
@@ -231,24 +244,39 @@ class Fetcher:
     def __init__(self, proxies: list[str], mode: str = "auto", request_gap: float = 4.0,
                  chromium_path: str | None = None, headless: bool = True, cache_ttl: float = 45.0) -> None:
         self.mode = mode if mode in {"http", "browser", "auto"} else "auto"
-        self.pool = ProxyPool.from_list(proxies)
+        self.pools = {site: ProxyPool.from_list(proxies) for site in SITES}
         self.http = HttpFetcher()
         self.browser = BrowserFetcher(chromium_path, headless)
         self.request_gap = request_gap
         self.cache_ttl = cache_ttl
         self._cache: dict[str, tuple[float, str]] = {}
-        self._gap_lock = asyncio.Lock()
-        self._last_request = 0.0
+        self._gap_locks = {site: asyncio.Lock() for site in SITES}
+        self._last_request = {site: 0.0 for site in SITES}
         self._inflight: dict[str, asyncio.Future] = {}
         self.stats = {"requests": 0, "ok": 0, "blocked": 0, "errors": 0, "browser": 0, "cache": 0}
         self.last_error = ""
 
-    async def _wait_gap(self) -> None:
-        async with self._gap_lock:
-            wait = self._last_request + self.request_gap * random.uniform(0.8, 1.5) - time.monotonic()
+    @property
+    def pool(self) -> ProxyPool:
+        """Пул Авито (для совместимости)."""
+        return self.pools["avito"]
+
+    def pool_summary(self) -> list[str]:
+        if len(self.pools["avito"].states) == 1 and not self.pools["avito"].states[0].url:
+            return [f"{'Авито' if site == 'avito' else 'Дром'}: {line}" for site in SITES
+                    for line in self.pools[site].summary()]
+        out = []
+        for site in SITES:
+            out.append(f"{'Авито' if site == 'avito' else 'Дром'}:")
+            out.extend("  " + line for line in self.pools[site].summary())
+        return out
+
+    async def _wait_gap(self, site: str = "avito") -> None:
+        async with self._gap_locks[site]:
+            wait = self._last_request[site] + self.request_gap * random.uniform(0.8, 1.5) - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
-            self._last_request = time.monotonic()
+            self._last_request[site] = time.monotonic()
 
     async def get(self, url: str, use_cache: bool = True) -> str:
         """HTML страницы. Одинаковые ссылки от разных пользователей скачиваются один раз."""
@@ -277,14 +305,16 @@ class Fetcher:
             self._inflight.pop(url, None)
 
     async def _get_uncached(self, url: str) -> str:
-        attempts = max(2, min(len(self.pool.states) + 1, 4))
+        site = site_key(url)
+        pool = self.pools[site]
+        attempts = max(2, min(len(pool.states) + 1, 4))
         last: Exception | None = None
         blocked = ""
         for attempt in range(attempts):
-            state = self.pool.acquire()
+            state = pool.acquire()
             use_browser = self.mode == "browser" or (
                 self.mode == "auto" and attempt > 0 and self.browser.available is not False)
-            await self._wait_gap()
+            await self._wait_gap(site)
             self.stats["requests"] += 1
             try:
                 if use_browser:
@@ -296,24 +326,24 @@ class Fetcher:
                 self.stats["errors"] += 1
                 reason = f"{type(exc).__name__}: {str(exc)[:150]}"
                 self.last_error = reason
-                self.pool.report_error(state, reason)
+                pool.report_error(state, reason)
                 if not use_browser:
                     await self.http.reset(state.url)
                 last = exc
                 continue
             if result.status == 404:
-                self.pool.report_ok(state)
+                pool.report_ok(state)
                 raise LookupError("Страница не найдена (404) — объявление снято или ссылка неверна")
             reason = detect_block(result.html, result.status)
             if reason:
                 self.stats["blocked"] += 1
-                self.last_error = f"{reason} ({state.label}, {result.via})"
-                self.pool.report_block(state, reason)
+                self.last_error = f"{'Дром' if site == 'drom' else 'Авито'}: {reason} ({state.label}, {result.via})"
+                pool.report_block(state, reason)
                 await self.http.reset(state.url)
                 last = BlockedError(reason)
                 blocked = reason
                 continue
-            self.pool.report_ok(state)
+            pool.report_ok(state)
             self.stats["ok"] += 1
             return result.html
         if isinstance(last, BlockedError):
@@ -324,7 +354,7 @@ class Fetcher:
 
     def set_proxies(self, proxies: list[str]) -> None:
         """Новый список прокси из настроек бота — без перезапуска."""
-        self.pool = ProxyPool.from_list(proxies)
+        self.pools = {site: ProxyPool.from_list(proxies) for site in SITES}
         self._cache.clear()
 
     def set_mode(self, mode: str) -> None:
@@ -333,20 +363,26 @@ class Fetcher:
             if mode != "http":
                 self.browser.available = None  # дать браузеру ещё шанс
 
-    async def test_proxy(self, proxy: str | None, url: str = "https://www.avito.ru/") -> tuple[bool, str]:
-        """Проверка одного прокси: (работает?, пояснение)."""
-        import time as _t
-        start = _t.monotonic()
+    async def test_proxy(self, proxy: str | None, url: str | None = None) -> tuple[bool, str]:
+        """Проверка прокси сразу на Авито и Дроме: (работает хоть где-то?, пояснение по площадкам)."""
+        targets = {site_key(url): url} if url else TEST_URLS
+        results = await asyncio.gather(*(self._test_one(proxy, u) for u in targets.values()))
+        parts = [f"{'Авито' if site == 'avito' else 'Дром'} {'✅' if ok else '❌'} {note}"
+                 for site, (ok, note) in zip(targets, results, strict=True)]
+        return any(ok for ok, _ in results), " · ".join(parts)
+
+    async def _test_one(self, proxy: str | None, url: str) -> tuple[bool, str]:
+        start = time.monotonic()
         try:
-            result = await self.http.fetch(url, proxy)
+            result = await asyncio.wait_for(self.http.fetch(url, proxy), timeout=30)
         except Exception as exc:
             await self.http.reset(proxy)
             return False, f"нет соединения ({type(exc).__name__})"
-        ms = int((_t.monotonic() - start) * 1000)
+        ms = int((time.monotonic() - start) * 1000)
         reason = detect_block(result.html, result.status)
         if reason:
-            return False, f"Авито блокирует: {reason}"
-        return True, f"работает, {ms} мс"
+            return False, f"блокирует: {reason}"
+        return True, f"{ms} мс"
 
     async def close(self) -> None:
         await self.http.close()

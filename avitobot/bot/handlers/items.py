@@ -64,7 +64,8 @@ async def _ensure_full(item: Item, monitor: Monitor) -> tuple[Item, str]:
     try:
         full = await asyncio.wait_for(monitor.load_full(item.url), timeout=60)
     except BlockedError:
-        return item, "Авито временно ограничил доступ — вопросы подобраны по карточке из выдачи"
+        return item, (f"{'Дром' if item.item_id.startswith('d') else 'Авито'} временно ограничил доступ — "
+                      "вопросы подобраны по карточке из выдачи")
     except LookupError:
         return item, "Объявление, похоже, снято с публикации"
     except Exception as exc:
@@ -245,7 +246,7 @@ async def analyze_link(message: Message, user: User, url: str, monitor: Monitor)
     try:
         listing = await asyncio.wait_for(monitor.load_full(url), timeout=60)
     except BlockedError:
-        warn = "Авито временно ограничил доступ, поэтому разбор только по ссылке."
+        warn = f"{'Дром' if site == 'drom' else 'Авито'} временно ограничил доступ, поэтому разбор только по ссылке."
     except LookupError:
         warn = "Объявление не найдено — возможно, оно снято с публикации."
     except Exception as exc:
