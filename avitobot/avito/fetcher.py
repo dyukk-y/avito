@@ -1,0 +1,327 @@
+"""Загрузка страниц Авито.
+
+* HttpFetcher — curl_cffi с TLS-отпечатком настоящего Chrome: ~30 МБ памяти вместо ~400 МБ у браузера.
+* BrowserFetcher — Chromium через Playwright (необязательная зависимость), когда http блокируют.
+* ProxyPool — ротация прокси с «остыванием» заблокированных адресов.
+* Fetcher — общий фасад: пауза между запросами, кэш одинаковых ссылок, авто-переключение на браузер.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import time
+from dataclasses import dataclass, field
+from urllib.parse import urlparse
+
+from .parser import BlockedError, detect_block
+
+log = logging.getLogger(__name__)
+
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+]
+BASE_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.6,en;q=0.5",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+
+# --------------------------------------------------------------- прокси
+
+@dataclass
+class ProxyState:
+    url: str | None            # None — прямое соединение
+    ok: int = 0
+    fails: int = 0
+    blocks: int = 0
+    cooldown_until: float = 0.0
+    last_error: str = ""
+
+    @property
+    def label(self) -> str:
+        if not self.url:
+            return "без прокси"
+        p = urlparse(self.url)
+        return f"{p.hostname}:{p.port}"
+
+    @property
+    def available(self) -> bool:
+        return time.monotonic() >= self.cooldown_until
+
+
+@dataclass
+class ProxyPool:
+    states: list[ProxyState] = field(default_factory=list)
+    _idx: int = 0
+
+    @classmethod
+    def from_list(cls, proxies: list[str]) -> "ProxyPool":
+        return cls([ProxyState(p) for p in proxies] or [ProxyState(None)])
+
+    def acquire(self) -> ProxyState:
+        n = len(self.states)
+        for _ in range(n):
+            state = self.states[self._idx % n]
+            self._idx += 1
+            if state.available:
+                return state
+        # все «остывают» — берём тот, что освободится раньше всех
+        return min(self.states, key=lambda s: s.cooldown_until)
+
+    def report_ok(self, state: ProxyState) -> None:
+        state.ok += 1
+        state.fails = 0
+        state.cooldown_until = 0
+
+    def report_block(self, state: ProxyState, reason: str) -> None:
+        state.blocks += 1
+        state.fails += 1
+        state.last_error = reason
+        # 5 мин, 10, 20 … до 2 часов
+        delay = min(300 * 2 ** (state.fails - 1), 7200)
+        state.cooldown_until = time.monotonic() + delay
+        log.warning("Прокси %s заблокирован (%s), пауза %d c", state.label, reason, delay)
+
+    def report_error(self, state: ProxyState, reason: str) -> None:
+        state.fails += 1
+        state.last_error = reason
+        if state.fails >= 3:
+            state.cooldown_until = time.monotonic() + min(60 * state.fails, 1800)
+
+    def summary(self) -> list[str]:
+        now = time.monotonic()
+        out = []
+        for s in self.states:
+            status = "🟢" if s.available else f"⏳ {int((s.cooldown_until - now) // 60) + 1} мин"
+            note = f" ({s.last_error})" if s.last_error and not s.available else ""
+            out.append(f"{status} {s.label} — ок {s.ok}, блок {s.blocks}{note}")
+        return out
+
+
+# --------------------------------------------------------------- загрузчики
+
+@dataclass
+class FetchResult:
+    html: str
+    status: int
+    via: str
+
+
+class HttpFetcher:
+    def __init__(self) -> None:
+        self._sessions: dict[str | None, object] = {}
+
+    async def _session(self, proxy: str | None):
+        from curl_cffi.requests import AsyncSession  # ленивый импорт
+
+        sess = self._sessions.get(proxy)
+        if sess is None:
+            sess = AsyncSession(impersonate="chrome", proxy=proxy, timeout=25, allow_redirects=True)
+            self._sessions[proxy] = sess
+        return sess
+
+    async def fetch(self, url: str, proxy: str | None) -> FetchResult:
+        sess = await self._session(proxy)
+        headers = dict(BASE_HEADERS, **{"User-Agent": random.choice(USER_AGENTS)})
+        resp = await sess.get(url, headers=headers)  # type: ignore[attr-defined]
+        return FetchResult(resp.text, resp.status_code, "http")
+
+    async def reset(self, proxy: str | None) -> None:
+        sess = self._sessions.pop(proxy, None)
+        if sess is not None:
+            try:
+                await sess.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+    async def close(self) -> None:
+        for proxy in list(self._sessions):
+            await self.reset(proxy)
+
+
+class BrowserFetcher:
+    """Chromium через Playwright. Браузер общий, контекст — новый на каждый запрос."""
+
+    def __init__(self, executable: str | None, headless: bool = True) -> None:
+        self.executable = executable or None
+        self.headless = headless
+        self._pw = None
+        self._browser = None
+        self._lock = asyncio.Lock()
+        self.available: bool | None = None
+
+    async def _ensure(self):
+        if self._browser is not None:
+            return self._browser
+        async with self._lock:
+            if self._browser is not None:
+                return self._browser
+            try:
+                from playwright.async_api import async_playwright
+            except ImportError:
+                self.available = False
+                raise RuntimeError("Playwright не установлен (pip install playwright)") from None
+            self._pw = await async_playwright().start()
+            kwargs = {"headless": self.headless, "args": ["--no-sandbox", "--disable-dev-shm-usage",
+                                                          "--disable-blink-features=AutomationControlled"]}
+            if self.executable:
+                kwargs["executable_path"] = self.executable
+            try:
+                self._browser = await self._pw.chromium.launch(**kwargs)
+            except Exception:
+                self.available = False
+                await self._pw.stop()
+                self._pw = None
+                raise
+            self.available = True
+            return self._browser
+
+    async def fetch(self, url: str, proxy: str | None) -> FetchResult:
+        browser = await self._ensure()
+        ctx_kwargs: dict = {"locale": "ru-RU", "timezone_id": "Europe/Moscow",
+                            "user_agent": random.choice(USER_AGENTS),
+                            "viewport": {"width": random.choice([1366, 1440, 1536, 1920]), "height": 900}}
+        if proxy:
+            p = urlparse(proxy)
+            ctx_kwargs["proxy"] = {"server": f"{p.scheme}://{p.hostname}:{p.port}",
+                                   "username": p.username or "", "password": p.password or ""}
+        context = await browser.new_context(**ctx_kwargs)
+        await context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        try:
+            page = await context.new_page()
+
+            async def block_heavy(route):
+                req = route.request
+                if req.resource_type in {"image", "media", "font"} or any(
+                        d in req.url for d in ("mc.yandex", "google-analytics", "top-fwz1.mail.ru", "yandex.ru/clck")):
+                    await route.abort()
+                else:
+                    await route.continue_()
+
+            await page.route("**/*", block_heavy)
+            resp = await page.goto(url, wait_until="domcontentloaded", timeout=40000)
+            try:
+                await page.wait_for_selector('[data-marker="item"], [data-marker="item-view/title-info"], h1', timeout=12000)
+            except Exception:
+                await page.wait_for_timeout(2500)
+            html = await page.content()
+            return FetchResult(html, resp.status if resp else 200, "browser")
+        finally:
+            await context.close()
+
+    async def close(self) -> None:
+        try:
+            if self._browser:
+                await self._browser.close()
+            if self._pw:
+                await self._pw.stop()
+        except Exception:
+            pass
+        self._browser = None
+        self._pw = None
+
+
+class Fetcher:
+    def __init__(self, proxies: list[str], mode: str = "auto", request_gap: float = 4.0,
+                 chromium_path: str | None = None, headless: bool = True, cache_ttl: float = 45.0) -> None:
+        self.mode = mode if mode in {"http", "browser", "auto"} else "auto"
+        self.pool = ProxyPool.from_list(proxies)
+        self.http = HttpFetcher()
+        self.browser = BrowserFetcher(chromium_path, headless)
+        self.request_gap = request_gap
+        self.cache_ttl = cache_ttl
+        self._cache: dict[str, tuple[float, str]] = {}
+        self._gap_lock = asyncio.Lock()
+        self._last_request = 0.0
+        self._inflight: dict[str, asyncio.Future] = {}
+        self.stats = {"requests": 0, "ok": 0, "blocked": 0, "errors": 0, "browser": 0, "cache": 0}
+        self.last_error = ""
+
+    async def _wait_gap(self) -> None:
+        async with self._gap_lock:
+            wait = self._last_request + self.request_gap * random.uniform(0.8, 1.5) - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_request = time.monotonic()
+
+    async def get(self, url: str, use_cache: bool = True) -> str:
+        """HTML страницы. Одинаковые ссылки от разных пользователей скачиваются один раз."""
+        now = time.monotonic()
+        cached = self._cache.get(url)
+        if use_cache and cached and now - cached[0] < self.cache_ttl:
+            self.stats["cache"] += 1
+            return cached[1]
+        if url in self._inflight:
+            return await asyncio.shield(self._inflight[url])
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._inflight[url] = fut
+        try:
+            html = await self._get_uncached(url)
+            self._cache[url] = (time.monotonic(), html)
+            if len(self._cache) > 300:
+                for key, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:100]:
+                    self._cache.pop(key, None)
+            fut.set_result(html)
+            return html
+        except BaseException as exc:
+            fut.set_exception(exc)
+            fut.exception()  # чтобы не было «exception was never retrieved»
+            raise
+        finally:
+            self._inflight.pop(url, None)
+
+    async def _get_uncached(self, url: str) -> str:
+        attempts = max(2, min(len(self.pool.states) + 1, 4))
+        last: Exception | None = None
+        blocked = ""
+        for attempt in range(attempts):
+            state = self.pool.acquire()
+            use_browser = self.mode == "browser" or (
+                self.mode == "auto" and attempt > 0 and self.browser.available is not False)
+            await self._wait_gap()
+            self.stats["requests"] += 1
+            try:
+                if use_browser:
+                    self.stats["browser"] += 1
+                    result = await self.browser.fetch(url, state.url)
+                else:
+                    result = await self.http.fetch(url, state.url)
+            except Exception as exc:  # сеть, таймаут, браузер не запустился
+                self.stats["errors"] += 1
+                reason = f"{type(exc).__name__}: {str(exc)[:150]}"
+                self.last_error = reason
+                self.pool.report_error(state, reason)
+                if not use_browser:
+                    await self.http.reset(state.url)
+                last = exc
+                continue
+            if result.status == 404:
+                self.pool.report_ok(state)
+                raise LookupError("Страница не найдена (404) — объявление снято или ссылка неверна")
+            reason = detect_block(result.html, result.status)
+            if reason:
+                self.stats["blocked"] += 1
+                self.last_error = f"{reason} ({state.label}, {result.via})"
+                self.pool.report_block(state, reason)
+                await self.http.reset(state.url)
+                last = BlockedError(reason)
+                blocked = reason
+                continue
+            self.pool.report_ok(state)
+            self.stats["ok"] += 1
+            return result.html
+        if isinstance(last, BlockedError):
+            raise last
+        if blocked:
+            raise BlockedError(blocked)
+        raise ConnectionError(self.last_error or "не удалось загрузить страницу") from last
+
+    async def close(self) -> None:
+        await self.http.close()
+        await self.browser.close()

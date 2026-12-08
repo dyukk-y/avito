@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)  # Telegram ID
+    username: Mapped[str | None] = mapped_column(String(64))
+    full_name: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    is_allowed: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_blocked_bot: Mapped[bool] = mapped_column(Boolean, default=False)  # пользователь заблокировал бота
+
+    # Настройки
+    quiet_from: Mapped[int | None] = mapped_column(Integer)   # час начала «тихих часов»
+    quiet_to: Mapped[int | None] = mapped_column(Integer)
+    signature: Mapped[str] = mapped_column(String(64), default="")
+    msg_style: Mapped[str] = mapped_column(String(8), default="full")   # full | short
+    show_photos: Mapped[bool] = mapped_column(Boolean, default=True)
+    notify_price_drop: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    searches: Mapped[list["Search"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+
+
+class Search(Base):
+    __tablename__ = "searches"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    # search — обычный поиск; links — служебный «поиск» для объявлений, присланных ссылкой
+    kind: Mapped[str] = mapped_column(String(8), default="search")
+    url: Mapped[str] = mapped_column(Text)
+    interval: Mapped[int] = mapped_column(Integer, default=300)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    min_price: Mapped[int | None] = mapped_column(BigInteger)
+    max_price: Mapped[int | None] = mapped_column(BigInteger)
+    include_words: Mapped[str] = mapped_column(Text, default="")
+    exclude_words: Mapped[str] = mapped_column(Text, default="")
+    below_market: Mapped[int] = mapped_column(Integer, default=0)  # слать только если дешевле рынка на N%
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    initialized: Mapped[bool] = mapped_column(Boolean, default=False)
+    next_check_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+    last_check_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_ok_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    error_streak: Mapped[int] = mapped_column(Integer, default=0)
+    checks: Mapped[int] = mapped_column(Integer, default=0)
+    found: Mapped[int] = mapped_column(Integer, default=0)
+    last_count: Mapped[int] = mapped_column(Integer, default=0)
+
+    user: Mapped[User] = relationship(back_populates="searches")
+
+
+class Item(Base):
+    """Объявление, увиденное в выдаче конкретного поиска."""
+    __tablename__ = "items"
+    __table_args__ = (UniqueConstraint("search_id", "item_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    search_id: Mapped[int] = mapped_column(ForeignKey("searches.id", ondelete="CASCADE"), index=True)
+    item_id: Mapped[str] = mapped_column(String(20), index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    url: Mapped[str] = mapped_column(Text)
+    price: Mapped[int | None] = mapped_column(BigInteger)
+    first_price: Mapped[int | None] = mapped_column(BigInteger)
+    description: Mapped[str] = mapped_column(Text, default="")
+    address: Mapped[str] = mapped_column(String(255), default="")
+    date_text: Mapped[str] = mapped_column(String(64), default="")
+    image_url: Mapped[str | None] = mapped_column(Text)
+    seller: Mapped[str] = mapped_column(String(128), default="")
+    has_delivery: Mapped[bool] = mapped_column(Boolean, default=False)
+    seller_type: Mapped[str] = mapped_column(String(40), default="")
+    seller_rating: Mapped[str] = mapped_column(String(20), default="")
+    params: Mapped[str] = mapped_column(Text, default="")   # JSON характеристик со страницы объявления
+    is_full: Mapped[bool] = mapped_column(Boolean, default=False)
+    first_seen: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    last_seen: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    notified: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class Favorite(Base):
+    __tablename__ = "favorites"
+    __table_args__ = (UniqueConstraint("user_id", "item_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    item_id: Mapped[str] = mapped_column(String(20))
+    title: Mapped[str] = mapped_column(String(255))
+    url: Mapped[str] = mapped_column(Text)
+    price: Mapped[int | None] = mapped_column(BigInteger)
+    added_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class Hidden(Base):
+    __tablename__ = "hidden"
+    __table_args__ = (UniqueConstraint("user_id", "item_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    item_id: Mapped[str] = mapped_column(String(20))
+
+
+class Template(Base):
+    """Свои заготовленные вопросы пользователя."""
+    __tablename__ = "templates"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    text: Mapped[str] = mapped_column(String(250))
+
+
+class Pending(Base):
+    """Уведомления, отложенные на «тихие часы»."""
+    __tablename__ = "pending"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    item_pk: Mapped[int] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(String(16), default="new")  # new | price
+    old_price: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

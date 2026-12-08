@@ -1,0 +1,39 @@
+from __future__ import annotations
+
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+
+from .models import Base
+
+engine: AsyncEngine | None = None
+SessionFactory: async_sessionmaker | None = None
+
+
+def _sqlite_pragmas(dbapi_conn, _record) -> None:
+    cur = dbapi_conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL")
+    cur.execute("PRAGMA foreign_keys=ON")
+    cur.execute("PRAGMA busy_timeout=5000")
+    cur.close()
+
+
+async def init_db(url: str) -> async_sessionmaker:
+    global engine, SessionFactory
+    engine = create_async_engine(url, echo=False)
+    if url.startswith("sqlite"):
+        event.listen(engine.sync_engine, "connect", _sqlite_pragmas)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    SessionFactory = async_sessionmaker(engine, expire_on_commit=False)
+    return SessionFactory
+
+
+def session():
+    if SessionFactory is None:
+        raise RuntimeError("База не инициализирована: вызовите init_db()")
+    return SessionFactory()
+
+
+async def close_db() -> None:
+    if engine is not None:
+        await engine.dispose()

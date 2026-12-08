@@ -1,0 +1,10 @@
+aiogram>=3.20,<4
+SQLAlchemy[asyncio]>=2.0.30,<3
+aiosqlite>=0.20
+pydantic-settings>=2.4
+beautifulsoup4>=4.12
+lxml>=5.2
+curl_cffi>=0.7
+tzdata>=2024.1
+# Необязательно: настоящий браузер, если Авито блокирует быстрые запросы (FETCH_MODE=auto/browser)
+playwright>=1.45

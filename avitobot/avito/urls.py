@@ -1,0 +1,178 @@
+"""Работа со ссылками Авито: нормализация, тип ссылки, категория, ID объявления."""
+from __future__ import annotations
+
+import re
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+AVITO_HOSTS = {"avito.ru", "www.avito.ru", "m.avito.ru"}
+# Параметры, которые не влияют на выдачу (метки, контекст приложения)
+JUNK_PARAMS = {"context", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term",
+               "from", "slocation", "localPriority", "iid", "src", "referrer", "searchId"}
+SORT_BY_DATE = "104"
+
+_ITEM_ID_RE = re.compile(r"_(\d{7,12})(?:$|[/?#])")
+_SHORT_ITEM_RE = re.compile(r"^/(\d{7,12})/?$")
+_URL_IN_TEXT_RE = re.compile(r"https?://(?:www\.|m\.)?avito\.ru/[^\s<>\"']+", re.I)
+
+
+def find_avito_url(text: str | None) -> str | None:
+    """Находит первую ссылку на Авито в произвольном тексте (например, пересланном сообщении)."""
+    if not text:
+        return None
+    m = _URL_IN_TEXT_RE.search(text)
+    return m.group(0).rstrip(").,;!") if m else None
+
+
+def is_avito_url(url: str) -> bool:
+    try:
+        p = urlparse(url.strip())
+    except ValueError:
+        return False
+    return p.scheme in {"http", "https"} and (p.hostname or "").lower() in AVITO_HOSTS
+
+
+def extract_item_id(url: str) -> str | None:
+    """ID объявления из ссылки на объявление; None — если это не объявление."""
+    try:
+        p = urlparse(url.strip())
+    except ValueError:
+        return None
+    path = p.path.rstrip("/")
+    m = _SHORT_ITEM_RE.match(path + "/") or _SHORT_ITEM_RE.match(path)
+    if m:
+        return m.group(1)
+    m = _ITEM_ID_RE.search(path + "/")
+    return m.group(1) if m else None
+
+
+def is_item_url(url: str) -> bool:
+    return is_avito_url(url) and extract_item_id(url) is not None
+
+
+def is_search_url(url: str) -> bool:
+    if not is_avito_url(url) or is_item_url(url):
+        return False
+    p = urlparse(url.strip())
+    segments = [s for s in p.path.split("/") if s]
+    # Выдача — это минимум город (/moskva) или город+категория, либо поиск ?q=
+    blocked = {"profile", "user", "brands", "favorites", "account", "items", "support", "help"}
+    if segments and segments[0] in blocked:
+        return False
+    return bool(segments) or "q=" in p.query
+
+
+def normalize_search_url(raw_url: str) -> str:
+    """Чистит ссылку на выдачу и принудительно ставит сортировку «по дате»."""
+    p = urlparse(raw_url.strip())
+    params = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=False) if k not in JUNK_PARAMS]
+    params = [(k, v) for k, v in params if k not in {"s", "p"}]  # p — номер страницы
+    params.append(("s", SORT_BY_DATE))
+    return urlunparse(("https", "www.avito.ru", p.path.rstrip("/") or "/", "", urlencode(params), ""))
+
+
+def normalize_item_url(raw_url: str) -> str:
+    p = urlparse(raw_url.strip())
+    path = p.path
+    if path.startswith("http"):
+        path = urlparse(path).path
+    return urlunparse(("https", "www.avito.ru", path, "", "", ""))
+
+
+# ---------------------------------------------------------------- категории
+# Ключ категории -> подсказки в пути URL и в названии
+CATEGORY_HINTS: dict[str, dict[str, tuple[str, ...]]] = {
+    "auto": {
+        "path": ("avtomobili", "mototsikly_i_mototehnika", "gruzoviki_i_spetstehnika", "vodnyy_transport"),
+        "title": ("седан", "хэтчбек", "кроссовер", "универсал", "внедорожник", " л.с", "л.с.", "мкпп", "акпп"),
+    },
+    "realty": {
+        "path": ("kvartiry", "komnaty", "doma_dachi_kottedzhi", "zemelnye_uchastki", "garazhi_i_mashinomesta",
+                 "kommercheskaya_nedvizhimost", "nedvizhimost_za_rubezhom"),
+        "title": ("-к. квартира", "квартира-студия", "комната", " м²", "сотк"),
+    },
+    "phones": {
+        "path": ("telefony", "mobilnye_telefony", "planshety_i_elektronnye_knigi", "noutbuki", "nastolnye_kompyutery",
+                 "tovary_dlya_kompyutera", "audio_i_video", "igry_pristavki_i_programmy", "fototehnika", "orgtehnika_i_rashodniki"),
+        "title": ("iphone", "samsung", "xiaomi", "redmi", "galaxy", "pixel", "ipad", "macbook", "ноутбук", "смартфон",
+                  "playstation", "ps5", "ps4", "xbox", "airpods", "видеокарт", "rtx", "gtx", "наушник", "телефон"),
+    },
+    "clothes": {
+        "path": ("odezhda_obuv_aksessuary", "detskaya_odezhda_i_obuv", "chasy_i_ukrasheniya", "krasota_i_zdorove"),
+        "title": ("кроссовки", "куртка", "пуховик", "платье", "джинсы", "ботинки", "пальто", "размер", "nike", "adidas"),
+    },
+    "home": {
+        "path": ("mebel_i_interer", "bytovaya_tehnika", "remont_i_stroitelstvo", "posuda_i_tovary_dlya_kuhni",
+                 "rasteniya", "dlya_doma_i_dachi"),
+        "title": ("диван", "шкаф", "кровать", "стол", "холодильник", "стиральн", "посудомоечн", "кресло", "комод"),
+    },
+    "animals": {
+        "path": ("zhivotnye", "sobaki", "koshki", "ptitsy", "akvarium", "drugie_zhivotnye"),
+        "title": ("щенок", "щенки", "котенок", "котята", "котёнок"),
+    },
+    "kids": {
+        "path": ("tovary_dlya_detey_i_igrushki",),
+        "title": ("коляск", "автокресл", "детск"),
+    },
+    "sport": {
+        "path": ("velosipedy", "sport_i_otdyh", "turizm", "ohota_i_rybalka"),
+        "title": ("велосипед", "самокат", "лыжи", "сноуборд", "тренажер", "тренажёр"),
+    },
+}
+
+CATEGORY_NAMES = {
+    "auto": "Транспорт", "realty": "Недвижимость", "phones": "Электроника", "clothes": "Одежда и обувь",
+    "home": "Для дома", "animals": "Животные", "kids": "Детские товары", "sport": "Спорт и отдых",
+    "general": "Разное",
+}
+
+
+def detect_category(url: str | None = None, title: str | None = None) -> str:
+    path = urlparse(url).path.lower() if url else ""
+    segments = set(path.split("/"))
+    for cat, hints in CATEGORY_HINTS.items():
+        if any(h in segments for h in hints["path"]):
+            return cat
+    t = f" {(title or '').lower()} "
+    for cat, hints in CATEGORY_HINTS.items():
+        if any(h in t for h in hints["title"]):
+            return cat
+    return "general"
+
+
+# Города (транслит Авито) для красивого имени поиска
+_CITIES = {
+    "moskva": "Москва", "sankt-peterburg": "Санкт-Петербург", "moskovskaya_oblast": "Московская обл.",
+    "leningradskaya_oblast": "Ленинградская обл.", "kazan": "Казань", "ekaterinburg": "Екатеринбург",
+    "novosibirsk": "Новосибирск", "nizhniy_novgorod": "Нижний Новгород", "krasnodar": "Краснодар",
+    "samara": "Самара", "rostov-na-donu": "Ростов-на-Дону", "ufa": "Уфа", "chelyabinsk": "Челябинск",
+    "omsk": "Омск", "perm": "Пермь", "voronezh": "Воронеж", "volgograd": "Волгоград", "krasnoyarsk": "Красноярск",
+    "tyumen": "Тюмень", "saratov": "Саратов", "tolyatti": "Тольятти", "izhevsk": "Ижевск", "barnaul": "Барнаул",
+    "irkutsk": "Иркутск", "habarovsk": "Хабаровск", "vladivostok": "Владивосток", "yaroslavl": "Ярославль",
+    "tomsk": "Томск", "orenburg": "Оренбург", "kemerovo": "Кемерово", "ryazan": "Рязань", "penza": "Пенза",
+    "lipetsk": "Липецк", "tula": "Тула", "kaliningrad": "Калининград", "sochi": "Сочи", "rossiya": "Вся Россия",
+    "all": "Вся Россия",
+}
+
+
+def suggest_search_name(url: str) -> str:
+    p = urlparse(url)
+    q = dict(parse_qsl(p.query))
+    segments = [s for s in p.path.split("/") if s]
+    parts: list[str] = []
+    if q.get("q"):
+        parts.append(f"«{q['q'][:40]}»")
+    elif len(segments) > 1:
+        last = segments[-1]
+        if "-ASg" in last or last.startswith("ASg"):  # закодированные фильтры
+            last = segments[-2] if len(segments) > 2 else last.split("-ASg")[0]
+        last = re.sub(r"-ASg.*$", "", last)
+        if last:
+            parts.append(last.replace("_", " ").replace("-", " ").capitalize())
+    else:
+        parts.append(CATEGORY_NAMES[detect_category(url)])
+    if segments:
+        city = _CITIES.get(segments[0])
+        if city:
+            parts.append(city)
+    name = " · ".join(parts) or "Поиск"
+    return name[:60]

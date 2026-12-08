@@ -1,0 +1,16 @@
+from aiogram import Router
+
+from . import admin, items, searches, settings, start
+
+ROUTERS = (admin.router, start.router, settings.router, searches.router, items.router)
+
+
+def build_router() -> Router:
+    root = Router(name="root")
+    for r in ROUTERS:  # позволяет собрать диспетчер повторно (тесты, перезапуск)
+        if r.parent_router is not None:
+            r.parent_router.sub_routers.remove(r)
+            r._parent_router = None
+    # порядок важен: items содержит «ловушку» для любого текста со ссылкой — он последний
+    root.include_routers(*ROUTERS)
+    return root
