@@ -11,11 +11,13 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, LinkPreviewOptions, Message
 
 from ... import sites
+from ...analysis import junk as J
 from ...analysis.price import compute_stats
 from ...db import repo
 from ...db.models import Search, User
 from ...monitor.filters import parse_price_range, parse_words
 from ...monitor.service import Monitor
+from ...prefs import parse_rules, site_prefs
 from ...runtime import Runtime
 from .. import wizard_logic as W
 from ..callbacks import SearchCB
@@ -68,6 +70,10 @@ def search_text(s: Search) -> str:
         lines.append(f"✅ Нужные слова: {escape(s.include_words)}")
     if s.exclude_words:
         lines.append(f"🚫 Стоп-слова: {escape(s.exclude_words[:200])}")
+    own = parse_rules(s.junk)
+    junk = (f"свой — {J.LEVEL_TITLES[J.level_of(s.site or 'avito', own)]}" if own is not None
+            else "как в настройках площадки")
+    lines.append(f"🧹 Фильтр шлака: {junk}" + (f" · отсеяно {s.junk_total}" if s.junk_total else ""))
     lines.append(f"⏱ Проверка каждые {fmt_interval(s.interval)}" + (" · 🔕 без звука" if s.silent else ""))
     lines.append(f"\n📈 Проверок: {s.checks} · последняя {_ago(s.last_check_at)} · в выдаче {s.last_count}")
     lines.append(f"🆕 Прислано новых: <b>{s.found}</b>")
@@ -126,8 +132,10 @@ async def add_search(message: Message, user: User, url: str, rt: Runtime) -> Non
             await message.answer("Такое отслеживание уже есть 👇", reply_markup=main_menu())
             await search_card_message(message, existing)
             return
-    interval = max(rt.settings.DEFAULT_INTERVAL, rt.min_interval)
-    search = await repo.create_search(user.id, sites.suggest_name(site, clean), clean, interval, site=site)
+    p = site_prefs(user, site, rt.settings)
+    interval = max(int(p["interval"]), rt.min_interval)
+    search = await repo.create_search(user.id, sites.suggest_name(site, clean), clean, interval, site=site,
+                                      silent=bool(p["silent"]))
     await message.answer(
         f"✅ Отслеживание «{escape(search.name)}» добавлено.\n⏳ Сейчас проверю выдачу и запомню текущие объявления — "
         "дальше пришлю только новые.\n\nНастроить фильтры можно кнопками ниже 👇", reply_markup=main_menu())
@@ -219,6 +227,11 @@ async def cb_dup(cb: CallbackQuery, callback_data: SearchCB, user: User, state: 
     d = W.from_json(s.spec) or {"site": s.site, "manual_url": s.url, "stop": []}
     d.update(pmin=s.min_price, pmax=s.max_price, interval=s.interval, below=s.below_market, silent=s.silent,
              car=W.from_json(s.car_filters), name=f"{s.name} (копия)"[:60], _seen_confirm=True)
+    own = parse_rules(s.junk)
+    if own is not None:
+        d["junk"] = J.level_of(s.site or "avito", own)
+        if d["junk"] == "custom":
+            d["junk_rules"] = sorted(own)
     d.pop("edit_id", None)
     await cb.answer("Копия: поменяйте что нужно и сохраните")
     await start_wizard(cb.message, state, rt, user, draft=d, step="confirm")
@@ -240,7 +253,7 @@ async def cb_check(cb: CallbackQuery, callback_data: SearchCB, user: User, monit
         else:
             note = f"В выдаче {res.total}, новых {res.new}, прислано {res.sent}"
             if res.skipped:
-                note += "\nОтсеяно фильтрами: " + ", ".join(f"{k} — {v}" for k, v in res.skipped.items())
+                note += "\nОтсеяно: " + ", ".join(f"{k} — {v}" for k, v in res.skipped.items())
     else:
         note = f"Ошибка: {res.error}"
     await _render(cb, s.id)

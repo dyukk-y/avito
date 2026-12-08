@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, select, update
 
+from ..analysis.junk import fingerprint
 from ..avito.parser import Listing
 from .models import KV, Favorite, Hidden, Item, Pending, Search, Template, User
 from .session import session
@@ -136,7 +137,8 @@ async def delete_search(search_id: int) -> None:
 async def due_searches(now: datetime, limit: int = 20) -> list[Search]:
     async with session() as s:
         q = (select(Search).join(User, User.id == Search.user_id)
-             .where(Search.is_active.is_(True), Search.next_check_at <= now, User.is_blocked_bot.is_(False))
+             .where(Search.is_active.is_(True), Search.next_check_at <= now, User.is_blocked_bot.is_(False),
+                    User.is_allowed.is_(True))
              .order_by(Search.next_check_at).limit(limit))
         return list(await s.scalars(q))
 
@@ -169,8 +171,9 @@ async def known_items(search_id: int, item_ids: list[str]) -> dict[str, Item]:
         return {r.item_id: r for r in rows}
 
 
-def _item_from_listing(search_id: int, l: Listing, notified: bool) -> Item:
-    return Item(search_id=search_id, item_id=l.item_id, title=l.title[:255], url=l.url, price=l.price,
+def _item_from_listing(search_id: int, l: Listing, notified: bool, reason: str = "") -> Item:
+    return Item(search_id=search_id, fp=fingerprint(l), skip_reason=reason[:80],
+                item_id=l.item_id, title=l.title[:255], url=l.url, price=l.price,
                 first_price=l.price, description=l.description, address=l.address[:255],
                 date_text=l.date_text[:64], image_url=l.image_url, seller=l.seller[:128],
                 seller_type=l.seller_type[:40], seller_rating=l.seller_rating[:20], specs=l.specs[:300],
@@ -228,11 +231,13 @@ async def upsert_link_item(user_id: int, l: Listing) -> Item:
     return result[0]
 
 
-async def add_items(search_id: int, listings: list[Listing], notified: bool) -> list[Item]:
+async def add_items(search_id: int, listings: list[Listing], notified: bool,
+                    reasons: dict[str, str] | None = None) -> list[Item]:
     if not listings:
         return []
+    reasons = reasons or {}
     async with session() as s:
-        items = [_item_from_listing(search_id, l, notified) for l in listings]
+        items = [_item_from_listing(search_id, l, notified, reasons.get(l.item_id, "")) for l in listings]
         s.add_all(items)
         await s.commit()
         return items
@@ -401,3 +406,53 @@ async def new_per_day(search_id: int, days: int = 7) -> list[int]:
             if 0 <= idx < days:
                 counts[idx] += 1
         return counts
+
+
+# --------------------------------------------------------------- фильтр шлака
+
+async def fp_seen(search_id: int, fps: list[str]) -> set[str]:
+    """Какие отпечатки уже встречались в этом поиске (у других объявлений)."""
+    fps = [f for f in set(fps) if f]
+    if not fps:
+        return set()
+    async with session() as s:
+        rows = await s.scalars(select(Item.fp).where(Item.search_id == search_id, Item.fp.in_(fps)))
+        return set(rows)
+
+
+async def notified_elsewhere(user_id: int, item_ids: list[str], search_id: int) -> set[str]:
+    """Объявления, которые уже присылались пользователю из других его отслеживаний."""
+    if not item_ids:
+        return set()
+    async with session() as s:
+        rows = await s.scalars(
+            select(Item.item_id).join(Search, Search.id == Item.search_id)
+            .where(Search.user_id == user_id, Search.id != search_id, Item.notified.is_(True),
+                   Item.item_id.in_(item_ids)))
+        return set(rows)
+
+
+async def skipped_items(search_id: int, limit: int = 20) -> list[Item]:
+    async with session() as s:
+        return list(await s.scalars(select(Item).where(Item.search_id == search_id, Item.skip_reason != "")
+                                    .order_by(Item.first_seen.desc(), Item.id.desc()).limit(limit)))
+
+
+async def skipped_counts(search_id: int, days: int = 7) -> dict[str, int]:
+    border = utcnow() - timedelta(days=days)
+    async with session() as s:
+        rows = await s.execute(select(Item.skip_reason, func.count(Item.id))
+                               .where(Item.search_id == search_id, Item.skip_reason != "", Item.first_seen >= border)
+                               .group_by(Item.skip_reason))
+        return dict(sorted(((r, n) for r, n in rows.all()), key=lambda x: -x[1]))
+
+
+async def set_site_active(user_id: int, site: str, active: bool) -> int:
+    async with session() as s:
+        q = update(Search).where(Search.user_id == user_id, Search.kind == "search", Search.site == site)
+        values: dict = {"is_active": active}
+        if active:
+            values.update(next_check_at=utcnow(), error_streak=0)
+        res = await s.execute(q.values(**values))
+        await s.commit()
+        return res.rowcount or 0

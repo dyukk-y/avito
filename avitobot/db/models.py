@@ -27,6 +27,8 @@ class User(Base):
     msg_style: Mapped[str] = mapped_column(String(8), default="full")   # full | short
     show_photos: Mapped[bool] = mapped_column(Boolean, default=True)
     notify_price_drop: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Отдельные настройки для Авито и Дрома (JSON, см. avitobot/prefs.py)
+    site_prefs: Mapped[str] = mapped_column(Text, default="")
 
     searches: Mapped[list["Search"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 
@@ -45,6 +47,9 @@ class Search(Base):
     # Фильтры по автомобилю (JSON): год, пробег, коробка, топливо, привод, «без битых»
     car_filters: Mapped[str] = mapped_column(Text, default="")
     silent: Mapped[bool] = mapped_column(Boolean, default=False)       # уведомления без звука
+    # Свой набор правил фильтра шлака (JSON-список); пусто — как в профиле площадки
+    junk: Mapped[str] = mapped_column(Text, default="")
+    junk_total: Mapped[int] = mapped_column(Integer, default=0)        # сколько шлака отсеяно за всё время
     url: Mapped[str] = mapped_column(Text)
     interval: Mapped[int] = mapped_column(Integer, default=300)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -95,6 +100,8 @@ class Item(Base):
     first_seen: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     last_seen: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     notified: Mapped[bool] = mapped_column(Boolean, default=False)
+    fp: Mapped[str] = mapped_column(String(250), default="", index=True)   # отпечаток для поиска перевыложенных
+    skip_reason: Mapped[str] = mapped_column(String(80), default="")      # почему не прислано
 
 
 class Favorite(Base):

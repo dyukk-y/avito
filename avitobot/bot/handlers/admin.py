@@ -41,7 +41,8 @@ async def home_view(rt: Runtime, monitor: Monitor) -> tuple[str, InlineKeyboardM
     f = monitor.fetcher
     lines = ["🛠 <b>Администрирование</b>\n",
              f"👑 Владелец: <code>{rt.owner_id or '—'}</code> · админов: {len(rt.admins)}",
-             f"🔐 Доступ: {'🔒 закрытый — только по приглашению' if rt.is_private else '🔓 открытый — для всех'}",
+             f"🔒 Бот закрытый: только приглашённые · активных приглашений {len(rt.active_invites())}"
+             + (f" · отклонено {len(rt.banned)}" if rt.banned else ""),
              f"👥 Пользователей: {g['users']} · отслеживаний: {g['active']} из {g['searches']} работают",
              f"🌐 Прокси: {len(rt.proxies) or 'нет (прямое соединение)'}",
              f"⚙️ Загрузка: {MODE_TITLES.get(rt.fetch_mode, rt.fetch_mode)}",
@@ -51,8 +52,7 @@ async def home_view(rt: Runtime, monitor: Monitor) -> tuple[str, InlineKeyboardM
     if f.last_error:
         lines.append(f"⚠️ Последняя ошибка: {escape(f.last_error[:160])}")
     kb = InlineKeyboardBuilder()
-    kb.row(_b("🔓 Сделать открытым" if rt.is_private else "🔒 Сделать закрытым", "priv"))
-    kb.row(_b("🔗 Пригласительная ссылка", "inv"), _b("👥 Пользователи", "users"))
+    kb.row(_b("🎟 Пригласить человека", "inv"), _b("👥 Пользователи", "users"))
     kb.row(_b(f"🌐 Прокси ({len(rt.proxies)})", "px"), _b(f"⚙️ Загрузка: {rt.fetch_mode}", "mode"))
     kb.row(_b(f"⏱ Мин. интервал: {fmt_interval(rt.min_interval)}", "minint"),
            _b(f"🔢 Лимит: {rt.max_searches}", "maxs"))
@@ -82,9 +82,9 @@ async def cb_admin(cb: CallbackQuery, callback_data: AdmCB, is_admin: bool, rt: 
         return
     a, v = callback_data.action, callback_data.v
     note = ""
-    if a == "priv":
-        await rt.set_private(not rt.is_private)
-        note = "🔒 Бот закрыт: пускаю только по приглашению" if rt.is_private else "🔓 Бот открыт для всех"
+    if a == "invoff":
+        await rt.revoke_invites()
+        note = "Все неиспользованные приглашения отозваны"
     elif a == "mode":
         await rt.set_fetch_mode(MODES[(MODES.index(rt.fetch_mode) + 1) % len(MODES)] if rt.fetch_mode in MODES else "auto")
         note = MODE_TITLES[rt.fetch_mode]
@@ -98,18 +98,28 @@ async def cb_admin(cb: CallbackQuery, callback_data: AdmCB, is_admin: bool, rt: 
         await rt.set_limit("max_searches", MAX_SEARCHES[(MAX_SEARCHES.index(cur) + 1) % len(MAX_SEARCHES)]
                            if cur in MAX_SEARCHES else 10)
         note = f"Лимит отслеживаний на человека: {rt.max_searches}"
-    elif a in {"inv", "invnew"}:
-        code = rt.invite_code if a == "inv" and rt.invite_code else await rt.new_invite()
+    elif a == "inv":
+        code = await rt.new_invite()
         me = await cb.bot.me()
         link = f"https://t.me/{me.username}?start=inv_{code}"
         kb = InlineKeyboardBuilder()
-        kb.row(_b("🔄 Новая ссылка (старая перестанет работать)", "invnew"))
+        kb.row(_b("🎟 Ещё одно приглашение", "inv"))
+        if len(rt.active_invites()) > 1:
+            kb.row(_b(f"🗑 Отозвать все неиспользованные ({len(rt.active_invites())})", "invoff"))
         kb.row(_b("⬅️ Назад", "home"))
-        await _edit(cb, f"🔗 <b>Пригласительная ссылка</b>\n\nКто откроет её — сразу получит доступ к боту:\n"
-                        f"<code>{link}</code>\n\n<i>Нажмите на ссылку, чтобы скопировать, и отправьте другу.</i>",
+        await _edit(cb, "🎟 <b>Одноразовое приглашение</b>\n\n"
+                        f"<code>{link}</code>\n\n"
+                        "• сработает для <b>одного</b> человека — потом ссылка сгорает;\n"
+                        "• действует 7 дней;\n"
+                        "• когда человек зайдёт, я сообщу.\n\n"
+                        "<i>Нажмите на ссылку, чтобы скопировать, и отправьте её тому, кого приглашаете.</i>",
                     kb.as_markup())
         await cb.answer()
         return
+    elif a == "unban":
+        await rt.set_banned(int(v), False)
+        note = "Снова может отправить заявку"
+        a = "users"
     elif a == "users" or a.startswith("u"):
         if a == "ua":
             u = await repo.get_user(int(v))
@@ -119,18 +129,31 @@ async def cb_admin(cb: CallbackQuery, callback_data: AdmCB, is_admin: bool, rt: 
         elif a == "uadm" and int(v) != rt.owner_id:
             await rt.set_admin(int(v), not rt.is_admin(int(v)))
             note = "Права администратора изменены"
+        elif a == "uban" and int(v) != rt.owner_id:
+            await repo.set_user_allowed(int(v), False)
+            await rt.set_banned(int(v), True)
+            note = "⛔ Заблокирован: бот больше не будет ему отвечать"
         rows = await repo.list_users(30)
-        lines = ["👥 <b>Пользователи</b> (последние 30)\n✅ — есть доступ, 🔒 — нет, 👑 — админ, 🚫 — заблокировал бота\n"]
+        lines = ["👥 <b>Пользователи</b> (последние 30)\n"
+                 "✅ — есть доступ, 🔒 — нет, 👑 — админ, ⛔ — отклонён, 🚫 — сам заблокировал бота\n"]
         kb = InlineKeyboardBuilder()
         for u, n in rows:
             mark = "👑" if rt.is_admin(u.id) else ("✅" if u.is_allowed else "🔒")
-            if u.is_blocked_bot:
+            if u.id in rt.banned:
+                mark = "⛔"
+            elif u.is_blocked_bot:
                 mark = "🚫"
             name = escape(u.full_name or "—")[:25] + (f" @{escape(u.username)}" if u.username else "")
             lines.append(f"{mark} {name} · <code>{u.id}</code> · отслеживаний {n}")
-            if u.id != rt.owner_id:
-                kb.row(_b(f"{'🔒 Закрыть' if u.is_allowed else '✅ Открыть'}: {(u.full_name or str(u.id))[:18]}", "ua", u.id),
-                       _b("👑 Админ" if not rt.is_admin(u.id) else "Снять админа", "uadm", u.id))
+            if u.id == rt.owner_id:
+                continue
+            short = (u.full_name or str(u.id))[:16]
+            if u.id in rt.banned:
+                kb.row(_b(f"↩️ Разбанить: {short}", "unban", u.id))
+            else:
+                kb.row(_b(f"{'🔒 Закрыть' if u.is_allowed else '✅ Пустить'}: {short}", "ua", u.id),
+                       _b("👑 Админ" if not rt.is_admin(u.id) else "Снять админа", "uadm", u.id),
+                       _b("⛔", "uban", u.id))
         kb.row(_b("⬅️ Назад", "home"))
         await _edit(cb, "\n".join(lines)[:4000], kb.as_markup())
         await cb.answer(note)
@@ -256,7 +279,7 @@ async def cmd_users(message: Message, is_admin: bool) -> None:
 
 
 @router.message(Command("allow", "deny"))
-async def cmd_allow(message: Message, command: CommandObject, is_admin: bool) -> None:
+async def cmd_allow(message: Message, command: CommandObject, is_admin: bool, rt: Runtime) -> None:
     if not is_admin:
         return
     arg = (command.args or "").strip()
@@ -265,6 +288,8 @@ async def cmd_allow(message: Message, command: CommandObject, is_admin: bool) ->
         return
     allow = command.command == "allow"
     await repo.set_user_allowed(int(arg), allow)
+    if allow:
+        await rt.set_banned(int(arg), False)
     await message.answer(("✅ Доступ выдан " if allow else "⛔ Доступ закрыт ") + f"<code>{arg}</code>")
     if allow:
         try:
@@ -273,11 +298,26 @@ async def cmd_allow(message: Message, command: CommandObject, is_admin: bool) ->
             pass
 
 
-@router.callback_query(AdminCB.filter(F.action == "allow"))
-async def cb_allow(cb: CallbackQuery, callback_data: AdminCB, is_admin: bool) -> None:
+@router.callback_query(AdminCB.filter(F.action == "ban"))
+async def cb_ban(cb: CallbackQuery, callback_data: AdminCB, is_admin: bool, rt: Runtime) -> None:
     if not is_admin:
         await cb.answer()
         return
+    await repo.set_user_allowed(callback_data.uid, False)
+    await rt.set_banned(callback_data.uid, True)
+    await cb.answer("Отклонено")
+    try:
+        await cb.message.edit_text(cb.message.html_text + "\n\n🚫 Отклонено — бот больше не будет ему отвечать")
+    except TelegramBadRequest:
+        pass
+
+
+@router.callback_query(AdminCB.filter(F.action == "allow"))
+async def cb_allow(cb: CallbackQuery, callback_data: AdminCB, is_admin: bool, rt: Runtime) -> None:
+    if not is_admin:
+        await cb.answer()
+        return
+    await rt.set_banned(callback_data.uid, False)
     await repo.set_user_allowed(callback_data.uid, True)
     await cb.answer("Доступ выдан")
     try:

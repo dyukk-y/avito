@@ -207,8 +207,8 @@ async def test_private_mode(db, bot, fake_session, fetcher, tmp_path):
     stranger = User(id=5, is_bot=False, first_name="Гость")
     await dp.feed_update(bot, msg_update("/start", user=stranger))
     texts = fake_session.texts()
-    assert "личный бот" in texts[0]
-    assert any("Хочет пользоваться ботом" in t for t in texts)  # админ получил уведомление
+    assert "закрытый бот" in texts[0]
+    assert any("Заявка на доступ" in t for t in texts)  # админ получил уведомление
     allow = next(p for p in fake_session.sent("SendMessage") if p["chat_id"] == 1)
     fake_session.clear()
     await dp.feed_update(bot, cb_update(buttons(allow)[0]["callback_data"], user=TG_USER))

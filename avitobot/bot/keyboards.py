@@ -4,7 +4,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardBu
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ..db.models import Search, User
-from .callbacks import AdmCB, SearchCB, SetCB
+from .callbacks import AdmCB, JunkCB, SearchCB, SetCB, SiteCB
 
 BTN_SEARCHES = "🔎 Мои отслеживания"
 BTN_NEW = "➕ Новое отслеживание"
@@ -69,6 +69,9 @@ def search_card(s: Search) -> InlineKeyboardMarkup:
                                 callback_data=SearchCB(action="market", id=s.id).pack()))
     kb.row(InlineKeyboardButton(text="✅ Нужные слова", callback_data=SearchCB(action="words_in", id=s.id).pack()),
            InlineKeyboardButton(text="🚫 Стоп-слова", callback_data=SearchCB(action="words_out", id=s.id).pack()))
+    kb.row(InlineKeyboardButton(text="🧹 Фильтр шлака", callback_data=JunkCB(sc=f"s{s.id}", a="show").pack()),
+           InlineKeyboardButton(text=f"🗑 Отсеяно: {s.junk_total or 0}",
+                                callback_data=SearchCB(action="skipped", id=s.id).pack()))
     kb.row(InlineKeyboardButton(text="🔕 Без звука" if s.silent else "🔔 Со звуком",
                                 callback_data=SearchCB(action="silent", id=s.id).pack()),
            InlineKeyboardButton(text="✏️ Название", callback_data=SearchCB(action="rename", id=s.id).pack()),
@@ -106,14 +109,14 @@ def quiet_label(user: User) -> str:
 
 def settings_kb(user: User, is_admin: bool = False) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="🟢 Авито — мои настройки", callback_data=SiteCB(site="avito", a="show").pack()),
+           InlineKeyboardButton(text="🚗 Дром — мои настройки", callback_data=SiteCB(site="drom", a="show").pack()))
     kb.row(InlineKeyboardButton(text=f"🌙 Тихие часы: {quiet_label(user)}", callback_data=SetCB(action="quiet").pack()))
     kb.row(InlineKeyboardButton(text=f"✉️ Стиль сообщений: {'подробно' if user.msg_style != 'short' else 'коротко'}",
                                 callback_data=SetCB(action="style").pack()))
     kb.row(InlineKeyboardButton(text=f"✍️ Подпись: {user.signature or 'нет'}", callback_data=SetCB(action="sign").pack()))
     kb.row(InlineKeyboardButton(text="🖼 Фото в карточках: " + ("да" if user.show_photos else "нет"),
-                                callback_data=SetCB(action="photos").pack()),
-           InlineKeyboardButton(text="📉 Снижение цен: " + ("да" if user.notify_price_drop else "нет"),
-                                callback_data=SetCB(action="drop").pack()))
+                                callback_data=SetCB(action="photos").pack()))
     kb.row(InlineKeyboardButton(text="📝 Мои шаблоны вопросов", callback_data=SetCB(action="tpl").pack()))
     if is_admin:
         kb.row(InlineKeyboardButton(text="🛠 Администрирование бота", callback_data=AdmCB(action="home").pack()))

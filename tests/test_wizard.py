@@ -219,23 +219,44 @@ async def test_zero_config_owner_invite_and_admin_panel(db, bot, fake_session, f
 
     await dp.feed_update(bot, msg_update("/start"))          # первый — владелец
     assert rt.owner_id == 1 and rt.is_private
-    stranger = User(id=7, is_bot=False, first_name="Друг")
+    stranger = User(id=7, is_bot=False, first_name="Чужой")
     s.clear()
     await dp.feed_update(bot, msg_update("/start", user=stranger))
-    assert "личный бот" in s.texts()[0]
+    assert "закрытый бот" in s.texts()[0]
+    assert any("Заявка на доступ" in t for t in s.texts())
+    s.clear()
+    await dp.feed_update(bot, msg_update("привет", user=stranger))   # не отвечает каждый раз — не спамит
+    assert s.texts() == []
 
-    # владелец открывает админку и получает пригласительную ссылку
+    # владелец открывает админку и получает одноразовую ссылку
     await dp.feed_update(bot, msg_update("/admin"))
-    assert "Администрирование" in s.texts()[-1]
+    assert "Администрирование" in s.texts()[-1] and "закрытый" in s.texts()[-1]
     s.clear()
     await dp.feed_update(bot, cb_update("adm:inv:"))
     link_text = s.sent("EditMessageText")[-1]["text"]
-    assert f"https://t.me/test_bot?start=inv_{rt.invite_code}" in link_text
+    code = next(iter(rt.active_invites()))
+    assert f"https://t.me/test_bot?start=inv_{code}" in link_text and "одного" in link_text
     friend = User(id=8, is_bot=False, first_name="Приглашённый")
     s.clear()
-    await dp.feed_update(bot, msg_update(f"/start inv_{rt.invite_code}", user=friend))
-    assert "Приглашение принято" in s.texts()[-1]
+    await dp.feed_update(bot, msg_update(f"/start inv_{code}", user=friend))
+    assert "Приглашение принято" in s.texts()[1]
+    assert any("По приглашению зашёл" in t for t in s.texts())
     assert (await repo.get_user(8)).is_allowed
+
+    # та же ссылка второй раз не работает
+    s.clear()
+    await dp.feed_update(bot, msg_update(f"/start inv_{code}", user=User(id=10, is_bot=False, first_name="Хитрый")))
+    assert "уже использована" in s.texts()[0]
+    assert not (await repo.get_user(10)).is_allowed
+
+    # отклонённого бот игнорирует полностью, а его поиски не проверяются
+    request = next(p for p in s.sent("SendMessage") if p["chat_id"] == 1 and "Заявка" in p["text"])
+    reject = [b for b in buttons(request) if "Отклонить" in b["text"]][0]
+    await dp.feed_update(bot, cb_update(reject["callback_data"]))
+    assert 10 in rt.banned
+    s.clear()
+    await dp.feed_update(bot, msg_update("/start", user=User(id=10, is_bot=False, first_name="Хитрый")))
+    assert s.calls == []
 
     # прокси добавляются из любого формата и сохраняются в базе
     await dp.feed_update(bot, cb_update("adm:pxadd:"))
@@ -243,18 +264,13 @@ async def test_zero_config_owner_invite_and_admin_panel(db, bot, fake_session, f
     assert rt.proxies == ["http://user:pass@1.2.3.4:8000", "http://user:pw@5.6.7.8:3128"]
     rt2 = Runtime(cfg)
     await rt2.load()
-    assert rt2.proxies == rt.proxies and rt2.owner_id == 1
+    assert rt2.proxies == rt.proxies and rt2.owner_id == 1 and rt2.banned == {10}
 
-    # открыть бота для всех
-    await dp.feed_update(bot, cb_update("adm:priv:"))
-    assert not rt.is_private
-    s.clear()
-    await dp.feed_update(bot, msg_update("/start", user=User(id=9, is_bot=False, first_name="Любой")))
-    assert "Авито + Дром монитор" in s.texts()[0]
-
-    # пользователи: забрать доступ
+    # пользователи: забрать доступ — поиски встают на паузу
+    await repo.create_search(8, "x", "https://www.avito.ru/moskva", 300)
     await dp.feed_update(bot, cb_update("adm:ua:8"))
     assert not (await repo.get_user(8)).is_allowed
+    assert not (await repo.list_searches(8))[0].is_active
 
 
 def test_parse_proxy_lines():

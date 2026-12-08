@@ -242,6 +242,9 @@ def _parse_card(card: Tag) -> Listing | None:
     seller_tag = card.select_one('[data-marker="item-line"]') or _find_by_class_prefix(card, "userInfoStep")
     badges = " ".join(t.get_text(" ", strip=True) for t in card.select('[data-marker*="badge"]')).lower()
     card_text = card.get_text(" ", strip=True).lower()
+    seller_text = clean_text(seller_tag.get_text(" ", strip=True) if seller_tag else "", 80)
+    company = re.search(r"реквизиты проверены|\bкомпания\b|\bмагазин\b|официальный дилер|автосалон",
+                        f"{seller_text} {badges}".lower())
 
     return Listing(
         item_id=str(item_id),
@@ -252,7 +255,8 @@ def _parse_card(card: Tag) -> Listing | None:
         address=clean_text(addr_tag.get_text(" ", strip=True) if addr_tag else "", 150),
         date_text=clean_text(date_tag.get_text(" ", strip=True) if date_tag else "", 40),
         image_url=_best_image(card),
-        seller=clean_text(seller_tag.get_text(" ", strip=True) if seller_tag else "", 80),
+        seller=seller_text,
+        seller_type="Компания" if company else "",
         has_delivery="доставк" in badges or "авито доставка" in card_text,
     )
 

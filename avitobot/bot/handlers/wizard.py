@@ -17,7 +17,9 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from ... import prefs as P
 from ... import sites
+from ...analysis import junk as J
 from ...analysis.cars import DRIVE, FUEL, GEARBOX
 from ...analysis.price import compute_stats
 from ...avito import urls as av
@@ -103,7 +105,10 @@ def render(d: dict, step: str, rt: Runtime) -> tuple[str, InlineKeyboardMarkup]:
             for i in range(0, len(buttons), 2):
                 kb.row(*buttons[i:i + 2])
             kb.row(_b("🇷🇺 Вся Россия", "city", av.ALL_RUSSIA))
-        kb.row(*_nav(d, step))
+        chosen = ("region" in d) if d.get("site") == "drom" else ("city" in d)
+        if chosen and d.get("_city_from_profile"):
+            text += "\n<i>📍 Подставил из ваших настроек — можно сразу «Далее».</i>"
+        kb.row(*_nav(d, step, "Далее ➡️" if chosen else None))
 
     elif step == "price":
         text += "\nДо какой цены? Или <b>напишите диапазон</b>: <code>10000-50000</code>, <code>от 20к</code>, <code>до 1.5м</code>"
@@ -169,8 +174,11 @@ def render(d: dict, step: str, rt: Runtime) -> tuple[str, InlineKeyboardMarkup]:
 
     elif step == "confirm":
         d["_seen_confirm"] = True
-        text = f"{head}\n<b>Всё готово — проверьте</b>\n\n{W.summary(d, with_url=True)}\n\n" \
-               "<i>Можно написать сообщением своё название.</i>"
+        text = (f"{head}\n<b>Всё готово — проверьте</b>\n\n{W.summary(d, with_url=False)}\n"
+                f"🧹 Фильтр шлака: <b>{junk_draft_label(d)}</b>\n"
+                f"🏷 Название: <b>{escape(W.default_name(d))}</b>\n\n🔗 <code>{escape(W.build_url(d))}</code>\n\n"
+                "<i>Можно написать сообщением своё название. 🧹 — что не присылать: перекупов, «куплю», "
+                "аксессуары, битые, мошенников…</i>")
         seq = [s for s in W.steps(d) if s not in {"site", "confirm"}]
         edit = [_b(f"✏️ {W.STEP_TITLES[s]}", "go", s) for s in seq]
         for i in range(0, len(edit), 3):
@@ -180,10 +188,27 @@ def render(d: dict, step: str, rt: Runtime) -> tuple[str, InlineKeyboardMarkup]:
         kb.row(InlineKeyboardButton(text="— Как часто проверять —", callback_data=WZ(a="noop").pack()))
         for i in range(0, len(ints), 4):
             kb.row(*ints[i:i + 4])
-        kb.row(_b("🔕 Без звука" if d.get("silent") else "🔔 Со звуком", "silent"))
+        kb.row(_b("🔕 Без звука" if d.get("silent") else "🔔 Со звуком", "silent"),
+               _b("🧹 Шлак: " + junk_draft_label(d), "junk"))
         kb.row(_b("💾 Сохранить" if d.get("edit_id") else "✅ Создать и запустить", "save"))
         kb.row(_b("✖️ Отмена", "cancel"))
     return text, kb.as_markup()
+
+
+JUNK_CYCLE = ["", "off", "base", "strict"]
+
+
+def junk_draft_label(d: dict) -> str:
+    lvl = d.get("junk") or ""
+    if not lvl:
+        return f"как в профиле ({d.get('_junk_profile', 'строгий')})"
+    return J.LEVEL_TITLES.get(lvl, lvl)
+
+
+def _profile_junk(d: dict, user: User, rt: Runtime) -> None:
+    site = d.get("site") or "avito"
+    rules = set(P.site_prefs(user, site, rt.settings)["junk"])
+    d["_junk_profile"] = J.LEVEL_TITLES[J.level_of(site, rules)]
 
 
 async def _show(target: Message | CallbackQuery, state: FSMContext, rt: Runtime, step: str | None = None) -> None:
@@ -231,6 +256,14 @@ async def edit_search_wizard(message: Message, state: FSMContext, rt: Runtime, u
              "pmax": search.max_price, "stop": [], "car": W.from_json(search.car_filters)}
     d.update(edit_id=search.id, interval=search.interval, silent=search.silent, below=search.below_market,
              name=search.name, _seen_confirm=True)
+    own = P.parse_rules(search.junk)
+    d.pop("junk", None)
+    d.pop("junk_rules", None)
+    if own is not None:
+        d["junk"] = J.level_of(search.site or "avito", own)
+        if d["junk"] == "custom":
+            d["junk_rules"] = sorted(own)
+    _profile_junk(d, user, rt)
     d.setdefault("car", W.from_json(search.car_filters))
     await start_wizard(message, state, rt, user, draft=d, step="confirm")
 
@@ -273,7 +306,15 @@ async def cb_wizard(cb: CallbackQuery, callback_data: WZ, state: FSMContext, rt:
                                        "<i>Например: https://www.avito.ru/moskva/telefony?q=iphone</i>")
             await cb.answer()
             return
-        d = {**W.new_draft(d.get("interval", 300)), "site": v}
+        p = P.site_prefs(user, v, rt.settings)
+        d = {**W.new_draft(max(int(p["interval"]), rt.min_interval)), "site": v, "silent": bool(p["silent"])}
+        if p["city"] is not None:
+            if v == "drom":
+                d["region"] = int(p["city"]) or None
+            else:
+                d["city"] = p["city"]
+            d["_city_from_profile"] = True
+        _profile_junk(d, user, rt)
         goto = W.next_step(d, "site")
     elif a == "cat":
         name, slug = av.CATEGORIES[int(v)]
@@ -339,6 +380,11 @@ async def cb_wizard(cb: CallbackQuery, callback_data: WZ, state: FSMContext, rt:
         goto = "confirm"
     elif a == "silent":
         d["silent"] = not d.get("silent")
+        goto = "confirm"
+    elif a == "junk":
+        cur = d.get("junk") or ""
+        d["junk"] = JUNK_CYCLE[(JUNK_CYCLE.index(cur) + 1) % len(JUNK_CYCLE)] if cur in JUNK_CYCLE else ""
+        d.pop("junk_rules", None)
         goto = "confirm"
     elif a == "save":
         await cb.answer("⏳ Сохраняю и проверяю…")
@@ -427,7 +473,15 @@ async def _save(message: Message, state: FSMContext, d: dict, user: User, rt: Ru
     fields = dict(min_price=d.get("pmin"), max_price=d.get("pmax"), exclude_words=W.exclude_words(d),
                   below_market=d.get("below", 0), silent=bool(d.get("silent")),
                   car_filters=W.to_json(W.car_filters(d)) if W.car_filters(d) else "")
-    spec = "" if d.get("manual_url") else W.to_json(d)
+    lvl = d.get("junk") or ""
+    site = d.get("site") or "avito"
+    if lvl in J.LEVELS:
+        fields["junk"] = P.dump_rules(J.preset(site, lvl))
+    elif lvl == "custom":
+        fields["junk"] = P.dump_rules(set(d.get("junk_rules") or []))
+    else:
+        fields["junk"] = ""
+    spec = "" if d.get("manual_url") else W.to_json({k: v for k, v in d.items() if k not in {"junk", "junk_rules"}})
     name = W.default_name(d)
     edit_id = d.get("edit_id")
     await state.clear()
@@ -459,12 +513,13 @@ async def _save(message: Message, state: FSMContext, d: dict, user: User, rt: Ru
         res = await monitor.check_now(search.id, quiet=True)
 
     search = await repo.get_search(search.id)
-    await message.answer(await first_result_text(search, res.ok, res.error, res.total), reply_markup=main_menu(),
+    junk = P.junk_label(search, user, rt.settings)
+    await message.answer(await first_result_text(search, res.ok, res.error, res.total, junk), reply_markup=main_menu(),
                          link_preview_options=NO_PREVIEW)
     await search_card_message(message, search)
 
 
-async def first_result_text(search: Search, ok: bool, error: str, total: int) -> str:
+async def first_result_text(search: Search, ok: bool, error: str, total: int, junk: str = "") -> str:
     if not ok:
         text = f"⚠️ Первая проверка не удалась: {escape(error)}\n"
         if "404" in error or "не найдена" in error:
@@ -481,6 +536,9 @@ async def first_result_text(search: Search, ok: bool, error: str, total: int) ->
     stats = compute_stats([i.price for i in items if i.price])
     if stats:
         lines.append(f"📊 Цены сейчас: обычно {money(stats.low)} – {money(stats.high)}, медиана {money(stats.median)}")
+    if junk and not junk.startswith("выключен"):
+        lines.append(f"🧹 Фильтр шлака: {junk} — перекупов, «куплю», аксессуары вместо товара, перевыложенные "
+                     "и мошеннические объявления не пришлю. Что отсеяно — в карточке отслеживания.")
     fresh = items[:3]
     if fresh:
         lines.append("\n🕒 Самые свежие сейчас:")

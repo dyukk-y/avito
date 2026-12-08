@@ -66,7 +66,7 @@ async def db(tmp_path):
 
 @pytest.fixture
 def cfg(tmp_path) -> Settings:
-    return Settings(BOT_TOKEN="42:TEST", DATA_DIR=str(tmp_path), ACCESS_MODE="open", REQUEST_GAP=0,
+    return Settings(BOT_TOKEN="42:TEST", DATA_DIR=str(tmp_path), REQUEST_GAP=0,
                     MIN_INTERVAL=60, DEFAULT_INTERVAL=300, TIMEZONE="Europe/Moscow", _env_file=None)
 
 

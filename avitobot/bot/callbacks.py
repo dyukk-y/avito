@@ -43,3 +43,17 @@ class AdmCB(CallbackData, prefix="adm"):
     """Панель администратора."""
     action: str
     v: str = ""
+
+
+class SiteCB(CallbackData, prefix="sp"):
+    """Личные настройки площадки (Авито / Дром)."""
+    site: str
+    a: str
+    v: str = ""
+
+
+class JunkCB(CallbackData, prefix="jk"):
+    """Фильтр шлака: sc — avito / drom (профиль) или s<ID> (отдельное отслеживание)."""
+    sc: str
+    a: str
+    k: str = ""

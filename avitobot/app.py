@@ -90,8 +90,8 @@ async def run(cfg: Settings = settings) -> None:
 
     me = await bot.get_me()
     owner = f"владелец {rt.owner_id}" if rt.owner_id else "владелец появится, когда кто-то первым напишет /start"
-    log.info("Бот @%s запущен: %s, доступ %s, прокси %d, загрузка %s, база %s", me.username, owner,
-             "закрытый" if rt.is_private else "открытый", len(rt.proxies), fetcher.mode, cfg.database_url)
+    log.info("Бот @%s запущен: %s, доступ закрытый, прокси %d, загрузка %s, база %s", me.username, owner,
+             len(rt.proxies), fetcher.mode, cfg.database_url)
     try:
         await bot.set_my_commands(COMMANDS)
     except Exception:

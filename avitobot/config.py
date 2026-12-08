@@ -25,9 +25,6 @@ class Settings(BaseSettings):
     ADMIN_IDS: str = ""
     # Доверенные пользователи сразу (через запятую)
     ALLOWED_USERS: str = ""
-    # open — ботом может пользоваться любой; private — только админы и те, кому выдали доступ.
-    # Пусто = private, если задан ADMIN_IDS, иначе open.
-    ACCESS_MODE: str = ""
     # Контакт, который видит посторонний в закрытом режиме
     CONTACT: str = ""
 
@@ -65,15 +62,6 @@ class Settings(BaseSettings):
     @cached_property
     def allowed_ids(self) -> set[int]:
         return _split_ids(self.ALLOWED_USERS)
-
-    @cached_property
-    def is_private(self) -> bool:
-        mode = self.ACCESS_MODE.strip().lower()
-        if mode in {"open", "public"}:
-            return False
-        if mode == "private":
-            return True
-        return bool(self.admin_ids)
 
     @cached_property
     def proxies(self) -> list[str]:

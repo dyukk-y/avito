@@ -85,10 +85,13 @@ def _parse_card(card: Tag) -> Listing | None:
     date = _txt(card.select_one('[data-ftid="bull_date"]'))
     badge = _txt(card.select_one('[data-ftid="bull_label_price-estimation"]')) or _txt(
         card.select_one('[data-ftid="component_price-estimation"]'))
+    text = card.get_text(" ", strip=True).lower()
+    dealer = bool(card.select_one('[data-ftid*="dealer"]')) or re.search(r"официальный дилер|автосалон|\bдилер\b", text)
     return Listing(
         item_id=item_id, title=clean_text(title, 200), url=normalize_item_url(href), price=price,
         description=badge, address=clean_text(location, 120), date_text=clean_text(date, 40),
         image_url=_image(card), site="drom", specs=clean_text(specs, 300),
+        seller_type="Компания" if dealer else "",
     )
 
 

@@ -13,6 +13,7 @@ from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 
 from .. import sites
 from ..analysis.cars import passes_car_filters
+from ..analysis.junk import JunkContext, fingerprint, junk_reason
 from ..analysis.price import PriceStats, compute_stats
 from ..analysis.text import analyze
 from ..avito.fetcher import Fetcher
@@ -21,6 +22,7 @@ from ..bot.cards import card_keyboard, card_text, money
 from ..config import Settings
 from ..db import repo
 from ..db.models import Item, Search, User
+from ..prefs import search_is_auto, search_query, search_rules, site_prefs
 from .filters import parse_words, passes
 
 log = logging.getLogger(__name__)
@@ -183,54 +185,82 @@ class Monitor:
                 await self._send_text(search.user_id, text)
             return result
 
+        prefs = site_prefs(user, search.site or "avito", self.settings)
         stats = compute_stats(await repo.recent_prices(search.id) + [l.price for l in fresh if l.price])
-        include, exclude = parse_words(search.include_words), parse_words(search.exclude_words)
+        include = parse_words(search.include_words)
+        exclude = parse_words(search.exclude_words) + [w for w in parse_words(prefs["stop"])
+                                                         if w not in parse_words(search.exclude_words)]
         car_flt = _json(search.car_filters)
         hidden = await repo.hidden_ids(user.id, ids)
-        max_age = timedelta(hours=self.settings.MAX_ITEM_AGE_HOURS)
+        max_age = timedelta(hours=int(prefs["max_age"]))
+        rules = search_rules(search, user, self.settings)
+        ctx = JunkContext(site=search.site or "avito", query=search_query(search), is_auto=search_is_auto(search),
+                          median=stats.median if stats else None)
+        if rules:
+            ctx.seen_fp = await repo.fp_seen(search.id, [fingerprint(l) for l in fresh])
+            ctx.elsewhere = await repo.notified_elsewhere(user.id, [l.item_id for l in fresh], search.id)
 
         to_notify: list[Listing] = []
         silent: list[Listing] = []
+        reasons: dict[str, str] = {}
+        junk_count = 0
         for l in fresh:
             reason = self._skip_reason(l, search, include, exclude, hidden, stats, max_age, car_flt)
+            if not reason:
+                reason = junk_reason(l, rules, ctx)
+                if reason:
+                    junk_count += 1
+                    reason = f"🧹 {reason}"
+            ctx.seen_fp.add(fingerprint(l))   # два одинаковых объявления в одной выдаче — второе считаем повтором
             if reason:
                 result.skipped[reason] = result.skipped.get(reason, 0) + 1
+                reasons[l.item_id] = reason
                 silent.append(l)
             else:
                 to_notify.append(l)
 
-        await repo.add_items(search.id, silent, notified=False)
+        await repo.add_items(search.id, silent, notified=False, reasons=reasons)
         saved = await repo.add_items(search.id, to_notify, notified=True)
 
         quiet = in_quiet(self.now_local().hour, user.quiet_from, user.quiet_to)
+        mute = bool(search.silent or prefs["silent"])
         overflow: list[Item] = []
         for idx, (item, listing) in enumerate(zip(saved, to_notify, strict=True)):
             if quiet:
                 await repo.add_pending(user.id, item.id, "new")
             elif idx < MAX_CARDS_PER_CHECK:
-                if await self.send_card(user, item, listing, search, stats, kind="new"):
+                if await self.send_card(user, item, listing, search, stats, kind="new", mute=mute):
                     result.sent += 1
             else:
                 overflow.append(item)
         if overflow:
             await self._send_overflow(user.id, search, overflow)
 
-        # снижение цены у уже известных объявлений
-        if user.notify_price_drop:
+        # снижение цены у уже известных объявлений (порог — в настройках площадки)
+        drop_min = int(prefs["drop"]) / 100
+        if drop_min > 0:
             for l in listings:
                 old = known.get(l.item_id)
                 if not old or old.price is None or l.price is None or l.price == old.price:
                     continue
                 await repo.update_item_price(old.id, l.price)
-                if l.price < old.price and l.item_id not in hidden and passes(
+                if l.price < old.price and l.item_id not in hidden and not old.skip_reason.startswith("🧹") and passes(
                         l, search.min_price, search.max_price, include, exclude)[0] and passes_car_filters(l, car_flt)[0]:
                     drop = (old.price - l.price) / old.price
-                    if drop >= 0.03:  # копеечные изменения не интересны
+                    if drop >= drop_min:
                         result.price_drops += 1
                         if quiet:
                             await repo.add_pending(user.id, old.id, "price", old.price)
                         else:
-                            await self.send_card(user, old, l, search, stats, kind="price", old_price=old.price)
+                            await self.send_card(user, old, l, search, stats, kind="price", old_price=old.price,
+                                                 mute=mute)
+        else:
+            for l in listings:
+                old = known.get(l.item_id)
+                if old and l.price is not None and old.price != l.price:
+                    await repo.update_item_price(old.id, l.price)
+        if junk_count:
+            await repo.update_search(search.id, junk_total=(search.junk_total or 0) + junk_count)
         await repo.touch_items(search.id, [i for i in ids if i in known])
         await repo.update_search(search.id, found=search.found + len(to_notify),
                                  **self._ok_fields(search, now, len(listings), 0))
@@ -268,7 +298,7 @@ class Monitor:
         streak = search.error_streak + 1
         reason = str(exc) or type(exc).__name__
         if isinstance(exc, BlockedError):
-            reason = f"Авито ограничил доступ ({exc})"
+            reason = f"{'Дром' if search.site == 'drom' else 'Авито'} ограничил доступ ({exc})"
         # экспоненциальная пауза: интервал × 2^n, но не больше часа
         delay = min(search.interval * 2 ** min(streak - 1, 4), 3600)
         await repo.update_search(search.id, error_streak=streak, last_error=reason[:500], checks=search.checks + 1,
@@ -279,16 +309,17 @@ class Monitor:
                                   f"⚠️ Поиск «{_esc(search.name)}» не удаётся проверить уже {streak} раз подряд.\n"
                                   f"Причина: {_esc(reason)}\n\n"
                                   "Бот продолжит попытки сам. Если так и будет — нужны качественные прокси "
-                                  "(мобильные/резидентские РФ) в переменной PROXIES.")
+                                  "(мобильные/резидентские РФ): ⚙️ Настройки → 🛠 Администрирование → 🌐 Прокси.")
         return CheckResult(ok=False, error=reason)
 
     # ------------------------------------------------------------ отправка
 
     async def send_card(self, user: User, item: Item, listing: Listing, search: Search,
-                        stats: PriceStats | None, kind: str = "new", old_price: int | None = None) -> bool:
+                        stats: PriceStats | None, kind: str = "new", old_price: int | None = None,
+                        mute: bool | None = None) -> bool:
         a = analyze(listing, search.url, stats.median if stats else None)
         kb = card_keyboard(item.id, listing.url)
-        silent = bool(search.silent)
+        silent = bool(search.silent) if mute is None else mute
         if user.show_photos and listing.image_url:
             caption = card_text(listing, a, search.name, stats, kind, old_price, max_len=1024)
             try:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import time
 
 from .config import Settings
 from .db import repo
@@ -16,12 +17,13 @@ class Runtime:
         self.settings = settings
         self.owner_id: int | None = None
         self.admins: set[int] = set(settings.admin_ids)
-        self.is_private: bool = settings.is_private if settings.ACCESS_MODE or settings.admin_ids else True
+        self.is_private: bool = True     # бот всегда закрытый: только владелец, админы и приглашённые
         self.proxies: list[str] = list(settings.proxies)
         self.fetch_mode: str = settings.FETCH_MODE
         self.min_interval: int = settings.MIN_INTERVAL
         self.max_searches: int = settings.MAX_SEARCHES_PER_USER
-        self.invite_code: str = ""
+        self.invites: dict[str, int] = {}    # одноразовые приглашения: код → срок действия (unix time)
+        self.banned: set[int] = set()        # отклонённые: бот их полностью игнорирует
         self.on_proxies_changed = None   # колбэк: обновить пул прокси в загрузчике
         self.on_mode_changed = None
 
@@ -32,8 +34,6 @@ class Runtime:
             self.admins.add(self.owner_id)
         if "admins" in kv:
             self.admins |= {int(x) for x in json.loads(kv["admins"])}
-        if "private" in kv:
-            self.is_private = kv["private"] == "1"
         if "proxies" in kv:
             self.proxies = json.loads(kv["proxies"])
         if kv.get("fetch_mode") in {"auto", "http", "browser"}:
@@ -42,7 +42,10 @@ class Runtime:
             self.min_interval = int(kv["min_interval"])
         if kv.get("max_searches", "").isdigit():
             self.max_searches = int(kv["max_searches"])
-        self.invite_code = kv.get("invite_code", "")
+        if "invites" in kv:
+            self.invites = {k: int(v) for k, v in json.loads(kv["invites"]).items()}
+        if "banned" in kv:
+            self.banned = {int(x) for x in json.loads(kv["banned"])}
 
     # ------------------------------------------------------------ владелец и доступ
 
@@ -65,14 +68,43 @@ class Runtime:
             self.admins.discard(user_id)
         await repo.kv_set("admins", json.dumps(sorted(self.admins - set(self.settings.admin_ids))))
 
-    async def set_private(self, value: bool) -> None:
-        self.is_private = value
-        await repo.kv_set("private", "1" if value else "0")
+    # ------------------------------------------------------------ приглашения и бан
+
+    INVITE_TTL = 7 * 24 * 3600
+
+    def active_invites(self) -> dict[str, int]:
+        now = int(time.time())
+        return {c: exp for c, exp in self.invites.items() if exp > now}
+
+    async def _save_invites(self) -> None:
+        self.invites = self.active_invites()
+        await repo.kv_set("invites", json.dumps(self.invites))
 
     async def new_invite(self) -> str:
-        self.invite_code = secrets.token_urlsafe(9)
-        await repo.kv_set("invite_code", self.invite_code)
-        return self.invite_code
+        """Одноразовая ссылка: срабатывает для одного человека и живёт 7 дней."""
+        code = secrets.token_urlsafe(9)
+        self.invites[code] = int(time.time()) + self.INVITE_TTL
+        await self._save_invites()
+        return code
+
+    async def use_invite(self, code: str) -> bool:
+        if code not in self.active_invites():
+            return False
+        self.invites.pop(code, None)
+        await self._save_invites()
+        return True
+
+    async def revoke_invites(self) -> None:
+        self.invites = {}
+        await self._save_invites()
+
+    async def set_banned(self, user_id: int, value: bool) -> None:
+        if value and (user_id == self.owner_id or user_id in self.settings.admin_ids):
+            return
+        (self.banned.add if value else self.banned.discard)(user_id)
+        if value:
+            self.admins.discard(user_id)
+        await repo.kv_set("banned", json.dumps(sorted(self.banned)))
 
     # ------------------------------------------------------------ загрузка страниц
 

@@ -26,21 +26,26 @@ HELP = """👋 <b>Авито + Дром монитор</b> — следит за
 • 🔎 До {max_searches} отслеживаний, у каждого свой интервал, фильтры, звук
 • 📊 Оценка цены относительно рынка, режим «🔥 только выгодные», аналитика по дням
 • 📉 Снижение цены на уже виденные объявления
+• 🧹 <b>Фильтр шлака</b>: не присылает перекупов, автосалоны, «куплю», аксессуары вместо товара,
+  перевыложенные объявления, мошенников, битые авто и проблемы с документами — отдельно для Авито и Дрома
 • ⚠️ Подозрительные объявления (предоплата, «я в другом городе», мессенджеры)
 • 🧠 Что продавец <b>не указал</b> — и 💬 <b>готовые вопросы продавцу</b>:
   «Актуально?», «Можно посмотреть?», «Когда удобно?», «Какое состояние?», ПТС, ДТП…
   Отметили галочками → бот собрал вежливое сообщение → «📋 Скопировать»
 • 🔗 Пришлите ссылку на <b>объявление</b> — разберу и подготовлю вопросы;
   ссылку на <b>выдачу</b> — добавлю как отслеживание
+• ⚙️ Свои настройки для Авито и для Дрома: город, интервал, свежесть, снижение цены, звук, стоп-слова
 • 🌙 Тихие часы, ⭐ избранное, 🙈 скрытие
 
 <b>Команды</b>: /new — новое отслеживание, /searches — мои отслеживания, /favorites — избранное,
 /settings — настройки, /status — статус, /cancel — отмена."""
 
 OWNER_HELLO = """👑 <b>Вы — владелец бота.</b>
-Всё уже настроено и работает, ничего делать не нужно. Если захотите:
-• пригласить друзей, сделать бота открытым, добавить прокси, поменять лимиты —
-  ⚙️ Настройки → 🛠 Администрирование (или /admin)"""
+Бот закрыт: посторонние его не видят, а их заявки приходят вам с кнопками «✅ Пустить» / «🚫 Отклонить».
+Всё уже настроено и работает. Если захотите:
+• пригласить человека — одноразовая ссылка в ⚙️ Настройки → 🛠 Администрирование (или /admin)
+• добавить прокси, поменять лимиты — там же
+• настроить Авито и Дром под себя — ⚙️ Настройки → 🟢 Авито / 🚗 Дром"""
 
 
 def help_text(rt) -> str:
@@ -50,13 +55,20 @@ def help_text(rt) -> str:
 @router.message(CommandStart())
 @router.message(Command("help"))
 @router.message(F.text == BTN_HELP)
-async def cmd_start(message: Message, state: FSMContext, rt, just_owner: bool = False) -> None:
+async def cmd_start(message: Message, state: FSMContext, rt, just_owner: bool = False, invited: bool = False) -> None:
     await state.clear()
     await message.answer(help_text(rt), reply_markup=main_menu())
     if just_owner:
         await message.answer(OWNER_HELLO)
-    elif message.text and message.text.startswith("/start inv_"):
+    elif invited:
         await message.answer("🎉 Приглашение принято — доступ открыт. Начните с «➕ Новое отслеживание».")
+        who = escape(message.from_user.full_name) + (f" (@{escape(message.from_user.username)})"
+                                                     if message.from_user.username else "")
+        for admin in rt.admins:
+            try:
+                await message.bot.send_message(admin, f"🎟 По приглашению зашёл: {who}, ID <code>{message.from_user.id}</code>")
+            except Exception:
+                pass
 
 
 @router.message(Command("cancel"))
@@ -88,7 +100,8 @@ async def cmd_status(message: Message, user: User, monitor: Monitor, is_admin: b
              f"Объявлений в базе: {stats['items']}"]
     for s in searches:
         icon = "🟢" if s.is_active and not s.error_streak else ("🟠" if s.is_active else "⏸")
-        line = f"\n{icon} <b>{escape(s.name)}</b>\n   проверка {_ago(s.last_check_at)}, в выдаче {s.last_count}, найдено {s.found}"
+        line = (f"\n{icon} <b>{escape(s.name)}</b>\n   проверка {_ago(s.last_check_at)}, в выдаче {s.last_count}, "
+                f"прислано {s.found}" + (f", 🧹 отсеяно {s.junk_total}" if s.junk_total else ""))
         if s.last_error:
             line += f"\n   ⚠️ {escape(s.last_error[:120])}"
         lines.append(line)
