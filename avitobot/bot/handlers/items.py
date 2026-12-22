@@ -8,30 +8,37 @@ from html import escape
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, LinkPreviewOptions, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ... import sites
-from ...analysis.price import compute_stats
+from ...analysis import junk as J
 from ...analysis.questions import build_questions
 from ...analysis.text import analyze
 from ...avito.parser import BlockedError, Listing
+from ...config import Settings
 from ...db import repo
 from ...db.models import Item, Search, User
+from ...monitor.filters import parse_words
+from ...monitor.judge import JUNK_MARK, Judge
 from ...monitor.service import Monitor
 from ...runtime import Runtime
-from ..callbacks import QCB, FavCB, ItemCB
+from ..callbacks import FB, QCB, FavCB, ItemCB, JunkCB, SearchCB, SellerCB
 from ..cards import (
     QUICK_TEXT,
     build_composed,
     card_keyboard,
     composed_keyboard,
     composed_text,
+    feedback_keyboard,
     full_text,
     money,
     questions_keyboard,
     questions_text,
     quick_keyboard,
+    title_words,
+    words_keyboard,
 )
 from ..keyboards import BTN_FAV, BTN_LINK, MENU_BUTTONS, main_menu
 from .searches import add_search
@@ -50,11 +57,10 @@ async def _load(pk: int, user: User) -> tuple[Item, Search] | None:
 
 async def _context(item: Item, search: Search, user: User):
     listing = repo.item_to_listing(item)
-    stats = compute_stats(await repo.recent_prices(search.id)) if search.kind == "search" else None
-    analysis = analyze(listing, search.url or listing.url, stats.median if stats else None)
+    analysis = analyze(listing, search.url or listing.url)
     custom = [(t.id, t.text) for t in await repo.list_templates(user.id)]
     prepared, default_mask = build_questions(listing, analysis, custom)
-    return listing, analysis, stats, prepared, default_mask
+    return listing, analysis, prepared, default_mask
 
 
 async def _ensure_full(item: Item, monitor: Monitor) -> tuple[Item, str]:
@@ -90,7 +96,7 @@ async def cb_questions(cb: CallbackQuery, callback_data: ItemCB, user: User, mon
     item, search = row
     await cb.answer("⏳ Читаю объявление и подбираю вопросы…" if not item.is_full else "")
     item, warn = await _ensure_full(item, monitor)
-    listing, analysis, _, prepared, mask = await _context(item, search, user)
+    listing, analysis, prepared, mask = await _context(item, search, user)
     text = questions_text(listing, analysis, prepared, mask)
     if warn:
         text += f"\n\n<i>ℹ️ {escape(warn)}</i>"
@@ -99,7 +105,7 @@ async def cb_questions(cb: CallbackQuery, callback_data: ItemCB, user: User, mon
 
 
 @router.callback_query(ItemCB.filter(F.action == "full"))
-async def cb_full(cb: CallbackQuery, callback_data: ItemCB, user: User, monitor: Monitor) -> None:
+async def cb_full(cb: CallbackQuery, callback_data: ItemCB, user: User, monitor: Monitor, settings: Settings) -> None:
     row = await _load(callback_data.pk, user)
     if not row:
         await cb.answer("Объявление уже удалено из базы", show_alert=True)
@@ -107,8 +113,9 @@ async def cb_full(cb: CallbackQuery, callback_data: ItemCB, user: User, monitor:
     item, search = row
     await cb.answer("⏳ Открываю объявление…")
     item, warn = await _ensure_full(item, monitor)
-    listing, analysis, stats, _, _ = await _context(item, search, user)
-    text = full_text(listing, analysis, stats)
+    listing = repo.item_to_listing(item)
+    v = (await Judge.build(search, user, settings)).look(listing)
+    text = full_text(listing, v.analysis, v.market, v.score, first_price=item.first_price)
     if warn:
         text += f"\n\n<i>ℹ️ {escape(warn)}</i>"
     await cb.message.answer(text, reply_markup=card_keyboard(item.id, item.url, full=True),
@@ -131,18 +138,116 @@ async def cb_fav(cb: CallbackQuery, callback_data: ItemCB, user: User) -> None:
         pass
 
 
-@router.callback_query(ItemCB.filter(F.action == "hide"))
+async def _markup(cb: CallbackQuery, kb: InlineKeyboardMarkup) -> None:
+    try:
+        await cb.message.edit_reply_markup(reply_markup=kb)
+    except TelegramBadRequest:
+        pass
+
+
+async def _hide(cb: CallbackQuery, user: User, item: Item) -> None:
+    await repo.hide_item(user.id, item.item_id)
+    try:
+        await cb.message.delete()
+    except TelegramBadRequest:
+        pass
+
+
+@router.callback_query(ItemCB.filter(F.action == "hide"))          # кнопка на карточках прошлых версий
 async def cb_hide(cb: CallbackQuery, callback_data: ItemCB, user: User) -> None:
     row = await _load(callback_data.pk, user)
     if not row:
         await cb.answer()
         return
-    await repo.hide_item(user.id, row[0].item_id)
     await cb.answer("🙈 Скрыто — больше не покажу, даже если цена изменится")
-    try:
-        await cb.message.delete()
-    except TelegramBadRequest:
-        pass
+    await _hide(cb, user, row[0])
+
+
+@router.callback_query(FB.filter())
+async def cb_feedback(cb: CallbackQuery, callback_data: FB, user: User, monitor: Monitor, settings: Settings) -> None:
+    """«👎 Не то» → причина → фильтры подстраиваются сами."""
+    row = await _load(callback_data.pk, user)
+    if not row:
+        await cb.answer("Объявление уже удалено из базы", show_alert=True)
+        return
+    item, search = row
+    listing = repo.item_to_listing(item)
+    a = callback_data.a
+    regular = search.kind == "search"
+    is_full = (cb.message.text or "").startswith("🔍")
+    if a == "menu":
+        await _markup(cb, feedback_keyboard(item.id, listing))
+        await cb.answer("Что не так? Подстрою фильтры")
+    elif a == "back":
+        await _markup(cb, card_keyboard(item.id, item.url, full=is_full))
+        await cb.answer()
+    elif a == "words":
+        words = title_words(listing)
+        if not words or not regular:
+            await cb.answer("Для этого объявления стоп-слово не добавить", show_alert=True)
+            return
+        await _markup(cb, words_keyboard(item.id, words))
+        await cb.answer("Какое слово лишнее?")
+    elif a == "hide":
+        await cb.answer("🙈 Скрыто — больше не покажу, даже если цена изменится")
+        await _hide(cb, user, item)
+    elif a == "seller":
+        if not item.seller_id:
+            await cb.answer("Продавец неизвестен — откройте «🔍 Подробнее» и попробуйте снова", show_alert=True)
+            return
+        await repo.block_seller(user.id, item.seller_id, item.seller or "без имени")
+        await cb.answer("🚷 Объявления этого продавца больше не придут")
+        kb = InlineKeyboardBuilder()
+        kb.row(InlineKeyboardButton(text="🚷 Чёрный список продавцов", callback_data=SellerCB(a="list").pack()))
+        await cb.message.answer(f"🚷 Продавец «{escape(item.seller or 'без имени')}» в чёрном списке — его объявления не "
+                                "придут ни из одного отслеживания.", reply_markup=kb.as_markup())
+        await _hide(cb, user, item)
+    elif a == "price":
+        if not item.price or not regular:
+            await cb.answer("Для этого объявления цену не поменять", show_alert=True)
+            return
+        limit = max(1, item.price - 1)
+        await repo.update_search(search.id, max_price=limit)      # фильтр бота; саму выдачу не перезапускаем
+        await cb.answer(f"💰 Теперь только дешевле {money(item.price)}")
+        await _tuned(cb, search.id, f"💰 «{escape(search.name)}»: присылаю только дешевле {money(item.price)}.")
+        await _hide(cb, user, item)
+    elif a == "word":
+        words = title_words(listing)
+        if callback_data.v >= len(words) or not regular:
+            await cb.answer()
+            return
+        word = words[callback_data.v]
+        current = parse_words(search.exclude_words)
+        new = f'"{word}"' if len(word) <= 4 else word
+        if new not in current:
+            await repo.update_search(search.id, exclude_words=", ".join([*current, new])[:500])
+        await cb.answer(f"🚫 «{word}» — в стоп-словах")
+        await _tuned(cb, search.id, f"🚫 «{escape(search.name)}»: объявления со словом «{escape(word)}» больше не придут.")
+        await _hide(cb, user, item)
+    elif a == "restore":
+        await cb.answer("↩️ Возвращаю")
+        rule = J.RULE_BY_REASON.get(item.skip_reason.removeprefix(JUNK_MARK).strip(), "")
+        reason = item.skip_reason
+        await repo.update_item(item.id, skip_reason="", notified=True)
+        v = (await Judge.build(search, user, settings)).look(listing)
+        await monitor.send_card(user, item, listing, search, v.market, score=v.score)
+        kb = InlineKeyboardBuilder()
+        if rule:
+            kb.row(InlineKeyboardButton(text=f"Выключить правило «{J.RULES[rule].label}»",
+                                        callback_data=JunkCB(sc=f"s{search.id}", a="off", k=rule).pack()))
+        kb.row(InlineKeyboardButton(text="🗑 К списку отсеянного",
+                                    callback_data=SearchCB(action="skipped", id=search.id).pack()))
+        await cb.message.answer(f"↩️ Вернул. Отсеяно было так: <i>{escape(reason) or '—'}</i>."
+                                + ("\nЕсли правило часто ошибается именно здесь — выключите его для этого отслеживания:"
+                                   if rule else ""), reply_markup=kb.as_markup())
+    else:
+        await cb.answer()
+
+
+async def _tuned(cb: CallbackQuery, search_id: int, text: str) -> None:
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="🎛 Все фильтры", callback_data=SearchCB(action="filters", id=search_id).pack()))
+    await cb.message.answer(f"✅ {text}\n<i>Передумаете — поменяйте в фильтрах отслеживания.</i>", reply_markup=kb.as_markup())
 
 
 # --------------------------------------------------------------- конструктор сообщения продавцу
@@ -154,7 +259,7 @@ async def cb_qs(cb: CallbackQuery, callback_data: QCB, user: User) -> None:
         await cb.answer("Объявление уже удалено из базы", show_alert=True)
         return
     item, search = row
-    listing, analysis, _, prepared, _ = await _context(item, search, user)
+    listing, analysis, prepared, _ = await _context(item, search, user)
     mask, st, op = callback_data.mask, callback_data.st, callback_data.op
     full_mask = (1 << len(prepared)) - 1
     mask &= full_mask
@@ -195,37 +300,48 @@ async def cb_qs(cb: CallbackQuery, callback_data: QCB, user: User) -> None:
 
 # --------------------------------------------------------------- избранное
 
+async def _favorites_view(user: User) -> tuple[str, InlineKeyboardMarkup | None]:
+    favs = await repo.list_favorites(user.id)
+    if not favs:
+        return ("⭐ <b>Избранное пусто</b>\nНажмите «⭐ В избранное» под любым объявлением — я буду следить за ним и сообщу, "
+                "если цена снизится или его снимут с публикации."), None
+    lines = ["⭐ <b>Избранное</b>\n<i>Слежу за каждым: сообщу о снижении цены и снятии с публикации.</i>\n"]
+    kb = InlineKeyboardBuilder()
+    for n, f in enumerate(favs[:40], 1):
+        price = money(f.price)
+        if f.first_price and f.price and f.price != f.first_price:
+            diff = round((f.price - f.first_price) / f.first_price * 100)
+            price += f" ({'📉 ' if diff < 0 else '📈 +'}{diff}%)"
+        lines.append(f"{n}. {'⛔ ' if f.gone else ''}<a href=\"{escape(f.url)}\">{escape(f.title[:60])}</a> — {price}"
+                     + (" · <i>снято</i>" if f.gone else ""))
+        kb.button(text=f"❌ {n}", callback_data=FavCB(action="del", id=f.id))
+    kb.adjust(6)
+    if any(f.gone for f in favs):
+        kb.row(InlineKeyboardButton(text="🧹 Убрать снятые", callback_data=FavCB(action="clean", id=0).pack()))
+    return "\n".join(lines), kb.as_markup()
+
+
 @router.message(Command("favorites"))
 @router.message(F.text == BTN_FAV)
 async def cmd_favorites(message: Message, user: User) -> None:
-    favs = await repo.list_favorites(user.id)
-    if not favs:
-        await message.answer("⭐ Избранное пусто. Нажмите «⭐ В избранное» под любым объявлением.")
-        return
-    lines = ["⭐ <b>Избранное</b>"]
-    kb = InlineKeyboardBuilder()
-    for n, f in enumerate(favs, 1):
-        lines.append(f"{n}. <a href=\"{escape(f.url)}\">{escape(f.title[:70])}</a> — {money(f.price)}")
-        kb.button(text=f"❌ {n}", callback_data=FavCB(action="del", id=f.id))
-    kb.adjust(6)
-    await message.answer("\n".join(lines), reply_markup=kb.as_markup(), link_preview_options=NO_PREVIEW)
+    text, kb = await _favorites_view(user)
+    await message.answer(text, reply_markup=kb, link_preview_options=NO_PREVIEW)
 
 
-@router.callback_query(FavCB.filter(F.action == "del"))
+@router.callback_query(FavCB.filter(F.action.in_({"del", "clean"})))
 async def cb_fav_del(cb: CallbackQuery, callback_data: FavCB, user: User) -> None:
-    await repo.remove_favorite(user.id, callback_data.id)
+    if callback_data.action == "clean":
+        for f in await repo.list_favorites(user.id):
+            if f.gone:
+                await repo.remove_favorite(user.id, f.id)
+    else:
+        await repo.remove_favorite(user.id, callback_data.id)
     await cb.answer("Удалено из избранного")
-    favs = await repo.list_favorites(user.id)
-    if not favs:
-        await cb.message.edit_text("⭐ Избранное пусто.")
-        return
-    lines = ["⭐ <b>Избранное</b>"]
-    kb = InlineKeyboardBuilder()
-    for n, f in enumerate(favs, 1):
-        lines.append(f"{n}. <a href=\"{escape(f.url)}\">{escape(f.title[:70])}</a> — {money(f.price)}")
-        kb.button(text=f"❌ {n}", callback_data=FavCB(action="del", id=f.id))
-    kb.adjust(6)
-    await cb.message.edit_text("\n".join(lines), reply_markup=kb.as_markup(), link_preview_options=NO_PREVIEW)
+    text, kb = await _favorites_view(user)
+    try:
+        await cb.message.edit_text(text, reply_markup=kb, link_preview_options=NO_PREVIEW)
+    except TelegramBadRequest:
+        pass
 
 
 # --------------------------------------------------------------- разбор объявления по ссылке
@@ -237,7 +353,7 @@ async def btn_link(message: Message) -> None:
                          "<i>Можно просто переслать сообщение со ссылкой или «Поделиться» из приложения.</i>")
 
 
-async def analyze_link(message: Message, user: User, url: str, monitor: Monitor) -> None:
+async def analyze_link(message: Message, user: User, url: str, monitor: Monitor, settings: Settings) -> None:
     site = sites.site_of(url) or "avito"
     url = sites.normalize_item(site, url)
     wait = await message.answer("⏳ Открываю объявление и разбираю…")
@@ -262,8 +378,13 @@ async def analyze_link(message: Message, user: User, url: str, monitor: Monitor)
         listing = Listing(item_id=item_id, title=title, url=url, site=site)
     item = await repo.upsert_link_item(user.id, listing)
     search = await repo.links_search(user.id)
-    listing, analysis, stats, prepared, mask = await _context(item, search, user)
-    text = full_text(listing, analysis, stats)
+    listing, analysis, prepared, mask = await _context(item, search, user)
+    # Если это объявление есть в одном из отслеживаний — там известны и цены похожих
+    source = await repo.find_in_searches(user.id, listing.item_id)
+    v = (await Judge.build(source or search, user, settings)).look(listing)
+    text = full_text(listing, analysis, v.market, v.score)
+    if listing.closed:
+        text += "\n\n⛔ <b>Объявление снято с публикации.</b>"
     if warn:
         text += f"\n\n<i>ℹ️ {escape(warn)}</i>"
     try:
@@ -279,19 +400,32 @@ async def analyze_link(message: Message, user: User, url: str, monitor: Monitor)
 
 @router.message(F.text & ~F.text.in_(MENU_BUTTONS) & ~F.text.startswith("/"))
 @router.message(F.caption)
-async def any_text(message: Message, user: User, rt: Runtime, monitor: Monitor) -> None:
+async def any_text(message: Message, user: User, rt: Runtime, monitor: Monitor, settings: Settings,
+                   state: FSMContext) -> None:
     """Любой текст: если в нём ссылка Авито/Дрома — понимаем, что с ней делать."""
     text = message.text or message.caption or ""
     url = sites.find_url(text)
     if not url:
-        await message.answer("Не понял 🙂 Чтобы следить за объявлениями — «➕ Новое отслеживание».\n"
-                             "Или пришлите ссылку с Авито/Дрома: на <b>выдачу</b> — добавлю отслеживание, "
-                             "на <b>объявление</b> — разберу его и подготовлю вопросы продавцу.",
-                             reply_markup=main_menu())
+        from .wizard import WZ, start_quick
+        phrase = " ".join(text.split())[:100]
+        # «камри от 2018 до 2 млн новосиб» — сразу готовое отслеживание на экране проверки
+        if message.text and "://" not in phrase and await start_quick(message, state, rt, user, phrase, force=False):
+            return
+        kb = None
+        if message.text and 2 < len(phrase) <= 60 and "://" not in phrase and not phrase.endswith("?"):
+            await state.update_data(quick_text=phrase)
+            kb = InlineKeyboardBuilder().row(InlineKeyboardButton(
+                text=f"🔎 Отслеживать «{phrase[:35]}» на Авито", callback_data=WZ(a="quick").pack())).as_markup()
+        await message.answer("🤔 Не уверен, что понял. Я умею:\n"
+                             "• искать по фразе: <code>iphone 13 до 50к москва</code>, <code>камри от 2018 до 2 млн</code>\n"
+                             "• следить за <b>выдачей</b> по ссылке с Авито или Дрома\n"
+                             "• разбирать <b>объявление</b> по ссылке и готовить вопросы продавцу\n"
+                             "• собирать отслеживание кнопками: «➕ Новое отслеживание»",
+                             reply_markup=kb or main_menu())
         return
     _, kind = sites.classify(url)
     if kind == "item":
-        await analyze_link(message, user, url, monitor)
+        await analyze_link(message, user, url, monitor, settings)
     elif kind == "search":
         await add_search(message, user, url, rt)
     else:

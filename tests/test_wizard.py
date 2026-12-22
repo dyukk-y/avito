@@ -53,7 +53,10 @@ async def test_avito_wizard_end_to_end(env):
     screen = wizard_screen(s)["text"]
     assert "Доп. фильтры" in screen and "20 000 – 60 000 ₽" in screen
     await send(cb_update(press(s, "Только с Авито Доставкой")))
-    await send(cb_update(press(s, "Без копий")))
+    # копии, магазины и неисправные уже отсеивает фильтр шлака — лишних кнопок нет; свои стоп-слова — текстом
+    assert not any("Без копий" in b["text"] for b in buttons(wizard_screen(s)))
+    await send(msg_update("витрина, восстановленный"))
+    assert "Стоп-слова: витрина, восстановленный" in wizard_screen(s)["text"]
     await send(cb_update(press(s, "дешевле рынка")))
     await send(cb_update(press(s, "Далее")))
     confirm = wizard_screen(s)["text"]
@@ -71,7 +74,7 @@ async def test_avito_wizard_end_to_end(env):
     search = (await repo.list_searches(1))[0]
     assert search.name == "Айфон для мамы" and search.url == url and search.site == "avito"
     assert search.interval == 600 and search.silent and search.below_market == 10
-    assert "копия" in search.exclude_words
+    assert search.exclude_words == "витрина, восстановленный"
     assert (search.min_price, search.max_price) == (20000, 60000)
     assert search.initialized and search.last_count == 2
     texts = s.texts()
@@ -194,15 +197,15 @@ async def test_wizard_back_cancel_and_link(env):
     await send(cb_update(press(s, "готовая ссылка")))
     await send(msg_update("https://auto.drom.ru/region54/lada/vesta/"))
     search = (await repo.list_searches(1))[0]
-    assert search.site == "drom" and search.name == "🚗 Lada (ВАЗ) Vesta · Новосибирск"
+    assert search.site == "drom" and search.name == "Lada (ВАЗ) Vesta · Новосибирск"
 
 
 def test_wizard_logic_names_and_steps():
     d = {"site": "avito", "cat": "avtomobili"}
     assert "car" in W.steps(d)
     assert W.default_name({"site": "avito", "query": "велосипед", "pmax": 15000, "city": "kazan"}) == \
-        "«велосипед» · до 15 тыс · Казань"
-    assert W.default_name({"site": "drom", "brand_name": "Kia", "model_name": "Rio", "region": 16}) == "🚗 Kia Rio · Казань"
+        "велосипед · до 15 тыс · Казань"
+    assert W.default_name({"site": "drom", "brand_name": "Kia", "model_name": "Rio", "region": 16}) == "Kia Rio · Казань"
     assert W.parse_year_range("2012-2018") == (2012, 2018)
     assert W.parse_year_range("от 2015") == (2015, None)
     assert W.parse_year_range("до 2010") == (None, 2010)

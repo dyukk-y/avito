@@ -24,7 +24,7 @@ def test_drom_urls():
     assert dr.slugify("Land Cruiser Prado") == "land_cruiser_prado"
     assert dr.slugify("Веста") == "vesta"
     assert dr.suggest_name("https://auto.drom.ru/region77/toyota/camry/?maxprice=2000000") == \
-        "🚗 Toyota Camry · до 2000 тыс · Москва"
+        "Toyota Camry · до 2000 тыс · Москва"
     text = "смотри https://auto.drom.ru/region54/lada/vesta/ и всё"
     assert sites.find_url(text) == "https://auto.drom.ru/region54/lada/vesta/"
 

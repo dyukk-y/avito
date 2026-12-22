@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
@@ -61,6 +63,15 @@ def session():
     if SessionFactory is None:
         raise RuntimeError("База не инициализирована: вызовите init_db()")
     return SessionFactory()
+
+
+async def backup(path: Path) -> None:
+    """Целостная копия базы на ходу (VACUUM INTO) — бот при этом продолжает работать."""
+    if engine is None or engine.dialect.name != "sqlite":
+        raise RuntimeError("резервная копия поддерживается только для SQLite")
+    async with engine.connect() as conn:
+        await (await conn.execution_options(isolation_level="AUTOCOMMIT")).execute(
+            text("VACUUM INTO :path"), {"path": str(path)})
 
 
 async def close_db() -> None:

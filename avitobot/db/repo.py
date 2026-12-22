@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import case, delete, func, select, update
 
 from ..analysis.junk import fingerprint
-from ..avito.parser import Listing
-from .models import KV, Favorite, Hidden, Item, Pending, Search, Template, User
+from ..analysis.market import Sample
+from ..avito.parser import Listing, parse_age
+from .models import KV, BlockedSeller, Favorite, Hidden, Item, Pending, Search, Template, User
 from .session import session
+
+GONE = "уже снято с публикации"
 
 
 def utcnow() -> datetime:
@@ -86,8 +90,8 @@ async def count_searches(user_id: int) -> int:
 async def create_search(user_id: int, name: str, url: str, interval: int, site: str = "avito", spec: str = "",
                         **fields) -> Search:
     async with session() as s:
-        search = Search(user_id=user_id, name=name, url=url, interval=interval, next_check_at=utcnow(), site=site,
-                        spec=spec, **fields)
+        fields.setdefault("next_check_at", utcnow())
+        search = Search(user_id=user_id, name=name, url=url, interval=interval, site=site, spec=spec, **fields)
         s.add(search)
         await s.commit()
         return search
@@ -121,9 +125,22 @@ async def links_search(user_id: int) -> Search:
 
 
 async def update_search(search_id: int, **fields) -> None:
+    if fields.get("initialized") is False:       # ссылка изменилась: цены и «лучшее» прежней выдачи больше не считаем
+        fields.setdefault("scope_at", utcnow())
     async with session() as s:
         await s.execute(update(Search).where(Search.id == search_id).values(**fields))
         await s.commit()
+
+
+async def finish_check(search_id: int, url: str, found: int = 0, junk: int = 0, **fields) -> bool:
+    """Итог проверки. Если за время проверки пользователь изменил отслеживание — ничего не трогаем:
+    новая выдача должна запуститься с чистого листа."""
+    async with session() as s:
+        res = await s.execute(update(Search).where(Search.id == search_id, Search.url == url)
+                              .values(found=Search.found + found, junk_total=func.coalesce(Search.junk_total, 0) + junk,
+                                      **fields))
+        await s.commit()
+        return bool(res.rowcount)
 
 
 async def delete_search(search_id: int) -> None:
@@ -173,12 +190,28 @@ async def known_items(search_id: int, item_ids: list[str]) -> dict[str, Item]:
 
 def _item_from_listing(search_id: int, l: Listing, notified: bool, reason: str = "") -> Item:
     return Item(search_id=search_id, fp=fingerprint(l), skip_reason=reason[:80],
-                item_id=l.item_id, title=l.title[:255], url=l.url, price=l.price,
+                item_id=l.item_id, title=l.title[:255], url=l.url, price=l.price, base_price=l.price,
+                seller_id=l.seller_id[:80],
                 first_price=l.price, description=l.description, address=l.address[:255],
                 date_text=l.date_text[:64], image_url=l.image_url, seller=l.seller[:128],
                 seller_type=l.seller_type[:40], seller_rating=l.seller_rating[:20], specs=l.specs[:300],
                 params=json.dumps(l.params, ensure_ascii=False) if l.params else "", is_full=l.is_full,
                 has_delivery=l.has_delivery, notified=notified, first_seen=utcnow(), last_seen=utcnow())
+
+
+def _date_now(item: Item) -> str:
+    """«5 минут назад» было верно, когда бот увидел объявление. Показываем позже — пересчитываем."""
+    text = item.date_text or ""
+    passed = utcnow() - item.first_seen if item.first_seen else timedelta(0)
+    if passed < timedelta(minutes=10) or not re.search(r"назад|только что", text, re.I):
+        return text
+    age = parse_age(text)
+    if age is None:
+        return text
+    minutes = int((age + passed).total_seconds() // 60)
+    if minutes < 60:
+        return f"{minutes} мин. назад"
+    return f"{minutes // 60} ч. назад" if minutes < 48 * 60 else f"{minutes // 1440} дн. назад"
 
 
 def item_to_listing(item: Item) -> Listing:
@@ -187,10 +220,10 @@ def item_to_listing(item: Item) -> Listing:
     except ValueError:
         params = {}
     return Listing(item_id=item.item_id, title=item.title, url=item.url, price=item.price,
-                   description=item.description or "", address=item.address or "", date_text=item.date_text or "",
+                   description=item.description or "", address=item.address or "", date_text=_date_now(item),
                    image_url=item.image_url, seller=item.seller or "", seller_type=item.seller_type or "",
                    seller_rating=item.seller_rating or "", has_delivery=item.has_delivery, params=params,
-                   is_full=item.is_full, specs=item.specs or "",
+                   is_full=item.is_full, specs=item.specs or "", seller_id=item.seller_id or "",
                    site="drom" if item.item_id.startswith("d") else "avito")
 
 
@@ -199,6 +232,8 @@ async def save_full_item(item_pk: int, l: Listing) -> None:
     values = dict(description=l.description, is_full=True, has_delivery=l.has_delivery,
                   params=json.dumps(l.params, ensure_ascii=False) if l.params else "",
                   seller=l.seller[:128], seller_type=l.seller_type[:40], seller_rating=l.seller_rating[:20])
+    if l.seller_id:
+        values["seller_id"] = l.seller_id[:80]
     if l.title and l.title != "Без названия":
         values["title"] = l.title[:255]
     if l.price:
@@ -207,8 +242,8 @@ async def save_full_item(item_pk: int, l: Listing) -> None:
         values["address"] = l.address[:255]
     if l.image_url:
         values["image_url"] = l.image_url
-    if l.date_text:
-        values["date_text"] = l.date_text[:64]
+    if l.date_text:                 # дату из выдачи не перебиваем: она привязана к моменту, когда бот увидел объявление
+        values["date_text"] = case((Item.date_text == "", l.date_text[:64]), else_=Item.date_text)
     if l.specs:
         values["specs"] = l.specs[:300]
     async with session() as s:
@@ -252,9 +287,18 @@ async def touch_items(search_id: int, item_ids: list[str]) -> None:
         await s.commit()
 
 
-async def update_item_price(item_pk: int, price: int | None) -> None:
+async def update_item_price(item_pk: int, price: int | None, base_price: int | None = None) -> None:
+    values: dict = {"price": price, "last_seen": utcnow()}
+    if base_price is not None:
+        values["base_price"] = base_price
     async with session() as s:
-        await s.execute(update(Item).where(Item.id == item_pk).values(price=price, last_seen=utcnow()))
+        await s.execute(update(Item).where(Item.id == item_pk).values(**values))
+        await s.commit()
+
+
+async def update_item(item_pk: int, **fields) -> None:
+    async with session() as s:
+        await s.execute(update(Item).where(Item.id == item_pk).values(**fields))
         await s.commit()
 
 
@@ -265,11 +309,27 @@ async def get_item(item_pk: int) -> tuple[Item, Search] | None:
         return (row[0], row[1]) if row else None
 
 
-async def recent_prices(search_id: int, limit: int = 300) -> list[int]:
+async def find_in_searches(user_id: int, item_id: str) -> Search | None:
+    """Отслеживание пользователя, в выдаче которого есть это объявление."""
     async with session() as s:
-        rows = await s.scalars(select(Item.price).where(Item.search_id == search_id, Item.price.is_not(None))
-                               .order_by(Item.last_seen.desc()).limit(limit))
-        return [p for p in rows if p]
+        return await s.scalar(select(Search).join(Item, Item.search_id == Search.id)
+                              .where(Search.user_id == user_id, Search.kind == "search", Item.item_id == item_id).limit(1))
+
+
+def _in_scope(search_id: int):
+    """Только объявления нынешней выдачи: после смены ссылки старые остаются в базе, но в расчётах не участвуют."""
+    since = select(Search.scope_at).where(Search.id == search_id).scalar_subquery()
+    return Item.last_seen >= func.coalesce(since, datetime(2000, 1, 1))
+
+
+async def market_samples(search_id: int, limit: int = 400) -> list[Sample]:
+    """Цены нормальных объявлений поиска — без шлака: чехлы за 500 ₽ не должны занижать цену телефона."""
+    async with session() as s:
+        rows = await s.execute(
+            select(Item.title, Item.price, Item.item_id)
+            .where(Item.search_id == search_id, Item.price.is_not(None), Item.skip_reason.not_like("🧹%"), _in_scope(search_id))
+            .order_by(Item.last_seen.desc()).limit(limit))
+        return [Sample(t, p, i) for t, p, i in rows.all() if p]
 
 
 async def cleanup_items(days: int) -> int:
@@ -289,7 +349,8 @@ async def add_favorite(user_id: int, item_id: str, title: str, url: str, price: 
         exists = await s.scalar(select(Favorite.id).where(Favorite.user_id == user_id, Favorite.item_id == item_id))
         if exists:
             return False
-        s.add(Favorite(user_id=user_id, item_id=item_id, title=title[:255], url=url, price=price))
+        s.add(Favorite(user_id=user_id, item_id=item_id, title=title[:255], url=url, price=price, first_price=price,
+                       checked_at=utcnow()))
         await s.commit()
         return True
 
@@ -304,6 +365,49 @@ async def list_favorites(user_id: int) -> list[Favorite]:
     async with session() as s:
         return list(await s.scalars(select(Favorite).where(Favorite.user_id == user_id)
                                     .order_by(Favorite.added_at.desc()).limit(50)))
+
+
+async def due_favorite(older_than: timedelta) -> tuple[Favorite, User] | None:
+    """Избранное, которое давно не проверяли (снижение цены, снятие с публикации)."""
+    border = utcnow() - older_than
+    async with session() as s:
+        row = (await s.execute(
+            select(Favorite, User).join(User, User.id == Favorite.user_id)
+            .where(Favorite.gone.is_not(True), (Favorite.checked_at.is_(None)) | (Favorite.checked_at <= border),
+                   User.is_allowed.is_(True), User.is_blocked_bot.is_(False))
+            .order_by(Favorite.checked_at.is_not(None), Favorite.checked_at).limit(1))).first()
+        return (row[0], row[1]) if row else None
+
+
+async def update_favorite(fav_id: int, **fields) -> None:
+    async with session() as s:
+        await s.execute(update(Favorite).where(Favorite.id == fav_id).values(**fields))
+        await s.commit()
+
+
+# --------------------------------------------------------------- продавцы, которых не показывать
+
+async def block_seller(user_id: int, seller_id: str, name: str) -> bool:
+    async with session() as s:
+        exists = await s.scalar(select(BlockedSeller.id).where(BlockedSeller.user_id == user_id,
+                                                               BlockedSeller.seller_id == seller_id))
+        if exists:
+            return False
+        s.add(BlockedSeller(user_id=user_id, seller_id=seller_id[:80], name=name[:128]))
+        await s.commit()
+        return True
+
+
+async def unblock_seller(user_id: int, pk: int) -> None:
+    async with session() as s:
+        await s.execute(delete(BlockedSeller).where(BlockedSeller.user_id == user_id, BlockedSeller.id == pk))
+        await s.commit()
+
+
+async def blocked_sellers(user_id: int) -> list[BlockedSeller]:
+    async with session() as s:
+        return list(await s.scalars(select(BlockedSeller).where(BlockedSeller.user_id == user_id)
+                                    .order_by(BlockedSeller.id.desc())))
 
 
 async def hide_item(user_id: int, item_id: str) -> None:
@@ -355,6 +459,7 @@ async def users_with_pending() -> list[int]:
 
 
 async def pop_pending(user_id: int) -> list[tuple[Pending, Item, Search]]:
+    """Забирает очередь; что не удалось доставить, вызывающий кладёт обратно через add_pending."""
     async with session() as s:
         rows = (await s.execute(
             select(Pending, Item, Search).join(Item, Item.id == Pending.item_pk)
@@ -388,10 +493,36 @@ async def search_items(search_id: int, limit: int = 10, order: str = "new") -> l
     async with session() as s:
         q = select(Item).where(Item.search_id == search_id)
         if order == "cheap":
-            q = q.where(Item.price.is_not(None), Item.last_seen >= utcnow() - timedelta(days=2)).order_by(Item.price)
+            q = q.where(Item.price.is_not(None), Item.last_seen >= utcnow() - timedelta(days=2),
+                        Item.skip_reason.not_like("🧹%"), _in_scope(search_id)).order_by(Item.price)
         else:
             q = q.order_by(Item.first_seen.desc(), Item.id.desc())
         return list(await s.scalars(q.limit(limit)))
+
+
+async def current_items(search_id: int, hours: float = 26, limit: int = 150, with_junk: bool = False) -> list[Item]:
+    """Что сейчас в выдаче — для «🏆 Лучшее сейчас» и для подсчёта «сколько прошло бы через фильтры»."""
+    async with session() as s:
+        last = await s.scalar(select(func.max(Item.last_seen)).where(Item.search_id == search_id))
+        if last is None:
+            return []
+        q = (select(Item).where(Item.search_id == search_id, Item.last_seen >= last - timedelta(hours=hours),
+                                Item.skip_reason != GONE, _in_scope(search_id),
+                                *(() if with_junk else (Item.skip_reason.not_like("🧹%"),)))
+             .order_by(Item.last_seen.desc(), Item.id.desc()).limit(limit))
+        return list(await s.scalars(q))
+
+
+async def items_since(search_id: int, since: datetime, notified: bool = True) -> list[Item]:
+    async with session() as s:
+        return list(await s.scalars(select(Item).where(Item.search_id == search_id, Item.first_seen >= since,
+                                                       Item.notified.is_(notified)).order_by(Item.id.desc())))
+
+
+async def users_for_digest(hour: int, today: str) -> list[User]:
+    async with session() as s:
+        return list(await s.scalars(select(User).where(User.digest_hour == hour, User.is_allowed.is_(True),
+                                                       User.is_blocked_bot.is_(False), User.digest_last != today)))
 
 
 async def new_per_day(search_id: int, days: int = 7) -> list[int]:
@@ -432,10 +563,15 @@ async def notified_elsewhere(user_id: int, item_ids: list[str], search_id: int) 
         return set(rows)
 
 
-async def skipped_items(search_id: int, limit: int = 20) -> list[Item]:
+async def skipped_items(search_id: int, limit: int = 20, offset: int = 0) -> list[Item]:
     async with session() as s:
         return list(await s.scalars(select(Item).where(Item.search_id == search_id, Item.skip_reason != "")
-                                    .order_by(Item.first_seen.desc(), Item.id.desc()).limit(limit)))
+                                    .order_by(Item.first_seen.desc(), Item.id.desc()).offset(offset).limit(limit)))
+
+
+async def skipped_total(search_id: int) -> int:
+    async with session() as s:
+        return await s.scalar(select(func.count(Item.id)).where(Item.search_id == search_id, Item.skip_reason != "")) or 0
 
 
 async def skipped_counts(search_id: int, days: int = 7) -> dict[str, int]:

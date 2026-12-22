@@ -7,15 +7,20 @@ from html import escape
 from ..analysis.cars import DRIVE, FUEL, GEARBOX
 from ..analysis.questions import fmt_price
 from ..avito import urls as av
+from ..drom import models as dm
 from ..drom import urls as dr
 
-# Готовые наборы стоп-слов
+# Готовые наборы стоп-слов — на случай, когда 🧹 фильтр шлака выключен или его правило отключено
 STOP_PRESETS: dict[str, tuple[str, str]] = {
-    "copies": ("🚫 Без копий и реплик", "копия, реплика, реплик, люкс копия, lux copy, 1:1"),
-    "broken": ("🚫 Без неисправных", "на запчасти, не работает, неисправ, не включается, разбит, под ремонт"),
-    "shops": ("🚫 Без магазинов и опта", "оптом, опт от, в наличии все, большой выбор, магазин"),
-    "swap": ("🚫 Без «только обмен»", "только обмен, обмен на"),
+    "copies": ("🚫 Без копий и реплик", "копия, реплика, люкс копия, lux copy, 1:1"),
+    "broken": ("🚫 Без неисправных", "на запчасти, не работает, неисправен, не включается, разбит, под ремонт"),
+    "shops": ("🚫 Без магазинов и опта", "оптом, опт от, большой выбор, наш магазин, интернет-магазин"),
+    "swap": ("🚫 Без «только обмен»", "только обмен, только на обмен"),
 }
+# Правило фильтра шлака, которое делает то же самое точнее: включено — набор стоп-слов не нужен
+PRESET_RULE = {"copies": "copy", "broken": "broken", "shops": "shops", "swap": "swap"}
+# Слова наборов из прошлых версий: при сохранении заменяются на актуальные
+_OLD_PRESET_WORDS = {"реплик", "неисправ", "магазин", "в наличии все", "обмен на"}
 
 AVITO_PRICES = [5_000, 10_000, 20_000, 30_000, 50_000, 100_000, 200_000, 500_000]
 DROM_PRICES = [300_000, 500_000, 700_000, 1_000_000, 1_500_000, 2_000_000, 3_000_000, 5_000_000]
@@ -24,7 +29,7 @@ MILEAGES = [0, 50_000, 100_000, 150_000, 200_000]
 INTERVALS = [120, 180, 300, 600, 900, 1800, 3600]
 
 AVITO_STEPS = ["site", "cat", "query", "city", "price", "extras", "confirm"]
-AVITO_CAR_STEPS = ["site", "cat", "query", "city", "price", "extras", "car", "confirm"]
+AVITO_CAR_STEPS = ["site", "cat", "query", "city", "price", "year", "car", "extras", "confirm"]
 DROM_STEPS = ["site", "brand", "model", "city", "price", "year", "car", "confirm"]
 MANUAL_STEPS = ["price", "extras", "confirm"]
 MANUAL_DROM_STEPS = ["price", "car", "confirm"]
@@ -81,18 +86,39 @@ def build_url(d: dict) -> str:
 
 
 def exclude_words(d: dict) -> str:
-    words: list[str] = []
-    for key in d.get("stop", []):
-        if key in STOP_PRESETS:
-            words.extend(w.strip() for w in STOP_PRESETS[key][1].split(","))
-    for w in (d.get("own_stop") or "").split(","):
-        if w.strip():
-            words.append(w.strip().lower())
-    seen: list[str] = []
-    for w in words:
-        if w and w not in seen:
-            seen.append(w)
-    return ", ".join(seen)
+    from ..monitor.filters import parse_words
+    words = [w for key in d.get("stop", []) if key in STOP_PRESETS for w in parse_words(STOP_PRESETS[key][1])]
+    words += parse_words(d.get("own_stop") or "")
+    return ", ".join(dict.fromkeys(words))[:500]
+
+
+def split_exclude(raw: str, stop: list[str]) -> str:
+    """Свои стоп-слова отслеживания — без тех, что пришли из готовых наборов."""
+    from ..monitor.filters import parse_words
+    preset = {w.strip() for k in STOP_PRESETS for w in STOP_PRESETS[k][1].split(",") if k in stop}
+    if stop:
+        preset |= _OLD_PRESET_WORDS
+    return ", ".join(w for w in parse_words(raw) if w not in preset)
+
+
+def visible_presets(d: dict, rules: set[str]) -> list[str]:
+    """Наборы, которые ещё не покрыты фильтром шлака (или уже включены пользователем)."""
+    return [k for k in STOP_PRESETS if PRESET_RULE[k] not in rules or k in d.get("stop", [])]
+
+
+def set_model(d: dict, brand: str, text: str) -> None:
+    """Модель из текста: «камри» → Camry/camry; незнакомая — транслитом (не найдётся — поищем по названию)."""
+    found = dm.find_model(text, brand)
+    if found:
+        d["model"], d["model_name"] = found[1], found[2]
+    else:
+        d["model"], d["model_name"] = dr.slugify(text), text.strip().title()[:40]
+
+
+def drop_fallback(d: dict) -> None:
+    """Марку или модель меняют — старый фильтр по названию модели больше не нужен."""
+    if d.pop("fallback_model", None):
+        d["include"] = ""
 
 
 def car_filters(d: dict) -> dict:
@@ -114,10 +140,10 @@ def default_name(d: dict) -> str:
             parts.append(f"до {short_money(d['pmax'])}")
         if d.get("region"):
             parts.append(dr.REGION_BY_CODE.get(d["region"], f"регион {d['region']}"))
-        return ("🚗 " + " · ".join(parts))[:60]
+        return " · ".join(parts)[:60]
     parts = []
     if d.get("query"):
-        parts.append(f"«{d['query'][:30]}»")
+        parts.append(d["query"][:30])
     elif d.get("cat"):
         parts.append(av.CATEGORY_TITLE.get(d["cat"], d["cat"]).split(" ", 1)[-1])
     else:
@@ -169,11 +195,11 @@ def car_label(car: dict) -> str:
     return ", ".join(parts) or "любые"
 
 
-def summary(d: dict, with_url: bool = False) -> str:
+def summary(d: dict, with_url: bool = False, with_site: bool = True) -> str:
     """Что уже выбрано — показывается на каждом шаге."""
     site = d.get("site")
     lines = []
-    if site:
+    if site and with_site:
         lines.append(f"{'🚗' if site == 'drom' else '🟢'} Площадка: <b>{'Дром' if site == 'drom' else 'Авито'}</b>")
     if d.get("manual_url"):
         lines.append("🔗 Своя ссылка")
@@ -201,11 +227,17 @@ def summary(d: dict, with_url: bool = False) -> str:
         extras.append("только частные")
     if d.get("title_only"):
         extras.append("поиск в названиях")
+    if d.get("exact"):
+        extras.append("только эта версия")
     extras.extend(STOP_PRESETS[k][0].replace("🚫 ", "").lower() for k in d.get("stop", []) if k in STOP_PRESETS)
     if d.get("below"):
         extras.append(f"дешевле рынка на {d['below']}%+")
     if extras:
         lines.append(f"🧩 Доп.: {escape(', '.join(extras))}")
+    if d.get("include") and not d.get("fallback_model"):
+        lines.append(f"✅ Нужные слова: {escape(d['include'][:150])}")
+    if d.get("own_stop"):
+        lines.append(f"🚫 Стоп-слова: {escape(d['own_stop'][:150])}")
     if d.get("car") and car_filters(d):
         lines.append(f"⚙️ Авто: {escape(car_label(d['car']))}")
     if d.get("_seen_confirm") or with_url:
@@ -218,7 +250,9 @@ def summary(d: dict, with_url: bool = False) -> str:
 
 
 def to_json(d: dict) -> str:
-    clean = {k: v for k, v in d.items() if not k.startswith("_") and k not in {"edit_id", "msg_id", "step"}}
+    # слова, правила шлака и порог оценки хранятся в самом отслеживании — в черновике были бы их устаревшие копии
+    skip = {"edit_id", "msg_id", "step", "include", "own_stop", "junk", "junk_rules", "min_score"}
+    clean = {k: v for k, v in d.items() if not k.startswith("_") and k not in skip}
     return json.dumps(clean, ensure_ascii=False)
 
 

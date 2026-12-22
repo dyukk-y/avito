@@ -6,12 +6,13 @@ from html import escape
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from ..analysis.price import PriceStats
+from ..analysis.market import Market
 from ..analysis.questions import Prepared, compose_message, fmt_price, mask_to_selected
+from ..analysis.score import Score
 from ..analysis.text import Analysis, missing_info
 from ..avito.parser import Listing
 from ..avito.urls import CATEGORY_NAMES
-from .callbacks import QCB, ItemCB
+from .callbacks import FB, QCB, ItemCB
 
 COPY_LIMIT = 256  # ограничение Telegram для кнопки «скопировать»
 
@@ -20,8 +21,21 @@ def money(value: int | None) -> str:
     return f"{fmt_price(value)} ₽" if value else "цена не указана"
 
 
-def card_text(l: Listing, a: Analysis, search_name: str = "", stats: PriceStats | None = None,
-              kind: str = "new", old_price: int | None = None, max_len: int = 1000) -> str:
+def market_line(l: Listing, market: Market | None) -> str:
+    """«💚 на 18% ниже похожих · медиана 45 000 ₽ (12 объявл.)»"""
+    if not market or not l.price:
+        return ""
+    _, verdict = market.stats.verdict(l.price)
+    if not verdict:
+        return ""
+    if market.similar:
+        verdict = verdict.replace("дешевле рынка", "дешевле похожих").replace("ниже рынка", "ниже похожих").replace(
+            "дороже рынка", "дороже похожих")
+    return f"{verdict} · медиана {fmt_price(market.stats.median)} ₽ ({market.stats.count} объявл.)"
+
+
+def card_text(l: Listing, a: Analysis, search_name: str = "", market: Market | None = None,
+              kind: str = "new", old_price: int | None = None, max_len: int = 1000, score: Score | None = None) -> str:
     head = {"new": "🆕", "price": "📉", "link": "🔎"}.get(kind, "🆕")
     lines = [f"{head} <b>{escape(l.title)}</b>"]
 
@@ -29,11 +43,12 @@ def card_text(l: Listing, a: Analysis, search_name: str = "", stats: PriceStats 
     if kind == "price" and old_price and l.price:
         drop = round((old_price - l.price) / old_price * 100)
         price_line += f"  <s>{fmt_price(old_price)} ₽</s> (−{drop}%)"
-    if stats and l.price:
-        _, verdict = stats.verdict(l.price)
-        if verdict:
-            price_line += f"\n📊 {verdict} · медиана {fmt_price(stats.median)} ₽"
+    rate = market_line(l, market)
+    if rate:
+        price_line += f"\n📊 {rate}"
     lines.append(price_line)
+    if score:
+        lines.append(escape(score.line()))
 
     if l.specs:
         lines.append(f"⚙️ {escape(l.specs)}")
@@ -65,7 +80,7 @@ def card_text(l: Listing, a: Analysis, search_name: str = "", stats: PriceStats 
     if missing:
         lines.append(f"🧠 Не указано: {escape(', '.join(missing[:4]))} — спросите кнопкой «💬»")
     if search_name:
-        lines.append(f"🔎 {escape(search_name)}")
+        lines.append(f"🔎 {escape(search_name)}" + (" · 🔬 проверено целиком" if l.is_full and kind != "link" else ""))
     text = "\n".join(lines)
     if len(text) > max_len:  # подпись к фото ограничена 1024 символами: сначала жертвуем описанием
         lines = [line for line in lines if not line.startswith("\n<i>")]
@@ -85,21 +100,66 @@ def card_keyboard(pk: int, url: str, in_favorites: bool = False, full: bool = Fa
            InlineKeyboardButton(text="💬 Вопросы продавцу", callback_data=ItemCB(action="q", pk=pk).pack()))
     row = [InlineKeyboardButton(text="⭐ В избранном" if in_favorites else "⭐ В избранное",
                                 callback_data=ItemCB(action="fav", pk=pk).pack()),
-           InlineKeyboardButton(text="🙈 Скрыть", callback_data=ItemCB(action="hide", pk=pk).pack())]
+           InlineKeyboardButton(text="👎 Не то", callback_data=FB(a="menu", pk=pk).pack())]
     if not full:
         row.append(InlineKeyboardButton(text="🔍 Подробнее", callback_data=ItemCB(action="full", pk=pk).pack()))
     kb.row(*row)
     return kb.as_markup()
 
 
-def full_text(l: Listing, a: Analysis, stats: PriceStats | None = None) -> str:
+def feedback_keyboard(pk: int, l: Listing) -> InlineKeyboardMarkup:
+    """«👎 Не то» — почему? Каждый ответ сразу подстраивает фильтры."""
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="🙈 Просто скрыть", callback_data=FB(a="hide", pk=pk).pack()))
+    if l.seller_id:
+        kb.row(InlineKeyboardButton(text="🚷 Не показывать этого продавца", callback_data=FB(a="seller", pk=pk).pack()))
+    if l.price:
+        kb.row(InlineKeyboardButton(text=f"💰 Дорого — искать дешевле {money(l.price)}",
+                                    callback_data=FB(a="price", pk=pk).pack()))
+    kb.row(InlineKeyboardButton(text="🔤 Не присылать с таким словом ›", callback_data=FB(a="words", pk=pk).pack()))
+    kb.row(InlineKeyboardButton(text="⬅️ Назад", callback_data=FB(a="back", pk=pk).pack()))
+    return kb.as_markup()
+
+
+def title_words(l: Listing) -> list[str]:
+    """Слова названия, из которых можно сделать стоп-слово одним нажатием."""
+    import re
+    out: list[str] = []
+    for w in re.findall(r"[A-Za-zА-Яа-яЁё]{2,}|\d{2,}", f"{l.title} {l.specs}"):
+        w = w.lower().replace("ё", "е")
+        if w not in out:
+            out.append(w)
+    return out[:12]
+
+
+def words_keyboard(pk: int, words: list[str]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for i, w in enumerate(words):
+        kb.button(text=f"🚫 {w}", callback_data=FB(a="word", pk=pk, v=i))
+    kb.adjust(3)
+    kb.row(InlineKeyboardButton(text="⬅️ Назад", callback_data=FB(a="menu", pk=pk).pack()))
+    return kb.as_markup()
+
+
+def favorite_keyboard(url: str) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="🔗 Открыть на Дроме" if "drom.ru" in url else "🔗 Открыть на Авито", url=url))
+    return kb.as_markup()
+
+
+def full_text(l: Listing, a: Analysis, market: Market | None = None, score: Score | None = None,
+              first_price: int | None = None) -> str:
     """Подробный разбор объявления (со страницы объявления)."""
     lines = [f"🔍 <b>{escape(l.title)}</b>", f"💰 <b>{money(l.price)}</b>"]
-    if stats and l.price:
-        diff, verdict = stats.verdict(l.price)
-        if verdict:
-            lines.append(f"📊 {verdict}\n     обычно {fmt_price(stats.low)}–{fmt_price(stats.high)} ₽, "
-                         f"медиана {fmt_price(stats.median)} ₽ ({stats.count} объявл.)")
+    if first_price and l.price and l.price < first_price:
+        lines.append(f"📉 Подешевело с момента, как я его увидел: было {fmt_price(first_price)} ₽ "
+                     f"(−{round((first_price - l.price) / first_price * 100)}%)")
+    rate = market_line(l, market)
+    if rate and market:
+        lines.append(f"📊 {rate}\n     обычно {fmt_price(market.stats.low)}–{fmt_price(market.stats.high)} ₽")
+    if score:
+        lines.append(f"🏅 {score.label} · <b>{score.value}/100</b>")
+        lines += [f"     + {escape(x)}" for x in score.plus[:5]] + [f"     − {escape(x)}" for x in score.minus[:4]]
     lines.append(f"🏷 {'Дром' if l.site == 'drom' else 'Авито'} · {CATEGORY_NAMES.get(a.category, 'Разное')}")
     if l.specs:
         lines.append(f"⚙️ {escape(l.specs)}")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from html import escape
 
 from aiogram import F, Router
@@ -8,26 +9,30 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, LinkPreviewOptions, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ... import sites
 from ...analysis import junk as J
 from ...analysis.price import compute_stats
+from ...config import Settings
 from ...db import repo
 from ...db.models import Search, User
 from ...monitor.filters import parse_price_range, parse_words
 from ...monitor.service import Monitor
-from ...prefs import parse_rules, site_prefs
+from ...prefs import junk_label, own_rules, search_spec, site_prefs
 from ...runtime import Runtime
 from .. import wizard_logic as W
-from ..callbacks import SearchCB
-from ..cards import money
+from ..callbacks import ItemCB, SearchCB
+from ..cards import market_line, money
 from ..keyboards import (
     BTN_SEARCHES,
     MARKET_STEPS,
     MENU_BUTTONS,
+    SCORE_STEPS,
     cancel_menu,
     confirm_delete,
+    filters_kb,
     fmt_interval,
     interval_picker,
     main_menu,
@@ -59,18 +64,20 @@ def search_text(s: Search) -> str:
     spec = W.from_json(s.spec)
     car = W.from_json(s.car_filters)
     if spec:
-        lines.append(W.summary({**spec, "pmin": s.min_price, "pmax": s.max_price, "below": s.below_market, "car": car}))
+        lines.append(W.summary({**spec, "pmin": s.min_price, "pmax": s.max_price, "below": s.below_market, "car": car}, with_site=False))
     else:
         lines.append(f"💰 Цена: {W.price_label(s.min_price, s.max_price)}")
         if car:
             lines.append(f"⚙️ Авто: {escape(W.car_label(car))}")
         if s.below_market:
             lines.append(f"🔥 Только дешевле рынка на {s.below_market}%+")
+    if s.min_score:
+        lines.append(f"🏅 Только с оценкой от {s.min_score}")
     if s.include_words:
-        lines.append(f"✅ Нужные слова: {escape(s.include_words)}")
+        lines.append(f"✅ Нужные слова: {escape(s.include_words[:200])}")
     if s.exclude_words:
         lines.append(f"🚫 Стоп-слова: {escape(s.exclude_words[:200])}")
-    own = parse_rules(s.junk)
+    own = own_rules(s)
     junk = (f"свой — {J.LEVEL_TITLES[J.level_of(s.site or 'avito', own)]}" if own is not None
             else "как в настройках площадки")
     lines.append(f"🧹 Фильтр шлака: {junk}" + (f" · отсеяно {s.junk_total}" if s.junk_total else ""))
@@ -217,7 +224,7 @@ async def cb_params(cb: CallbackQuery, callback_data: SearchCB, user: User, stat
 
 @router.callback_query(SearchCB.filter(F.action == "dup"))
 async def cb_dup(cb: CallbackQuery, callback_data: SearchCB, user: User, state: FSMContext, rt: Runtime) -> None:
-    from .wizard import start_wizard
+    from .wizard import load_filters, profile_junk, start_wizard
     s = await _own(cb, user, callback_data.id)
     if not s:
         return
@@ -227,11 +234,8 @@ async def cb_dup(cb: CallbackQuery, callback_data: SearchCB, user: User, state: 
     d = W.from_json(s.spec) or {"site": s.site, "manual_url": s.url, "stop": []}
     d.update(pmin=s.min_price, pmax=s.max_price, interval=s.interval, below=s.below_market, silent=s.silent,
              car=W.from_json(s.car_filters), name=f"{s.name} (копия)"[:60], _seen_confirm=True)
-    own = parse_rules(s.junk)
-    if own is not None:
-        d["junk"] = J.level_of(s.site or "avito", own)
-        if d["junk"] == "custom":
-            d["junk_rules"] = sorted(own)
+    load_filters(d, s)
+    profile_junk(d, user, rt)
     d.pop("edit_id", None)
     await cb.answer("Копия: поменяйте что нужно и сохраните")
     await start_wizard(cb.message, state, rt, user, draft=d, step="confirm")
@@ -269,7 +273,7 @@ async def cb_stats(cb: CallbackQuery, callback_data: SearchCB, user: User) -> No
     per_day = await repo.new_per_day(s.id, 7)
     top = max(per_day) or 1
     spark = "".join(SPARK[min(len(SPARK) - 1, round(n / top * (len(SPARK) - 1)))] for n in per_day)
-    stats = compute_stats(await repo.recent_prices(s.id))
+    stats = compute_stats([x.price for x in await repo.market_samples(s.id)])
     cheap = await repo.search_items(s.id, limit=5, order="cheap")
     lines = [f"📊 <b>Аналитика</b> · {escape(s.name)}\n",
              f"🆕 Новых за 7 дней: <b>{sum(per_day)}</b>  <code>{spark}</code>",
@@ -281,6 +285,10 @@ async def cb_stats(cb: CallbackQuery, callback_data: SearchCB, user: User) -> No
                   f"     выгодно — ниже {money(int(stats.median * 0.85))}"]
     else:
         lines.append("\n💰 Для оценки цен нужно хотя бы 8 объявлений с ценой — подождите немного.")
+    counts = await repo.skipped_counts(s.id)
+    if counts:
+        lines.append(f"\n🗑 <b>Отсеяно за 7 дней: {sum(counts.values())}</b>")
+        lines += [f"     {escape(k)} — {n}" for k, n in list(counts.items())[:6]]
     if cheap:
         lines.append("\n💎 <b>Самые дешёвые сейчас:</b>")
         for it in cheap:
@@ -331,14 +339,118 @@ async def cb_setint(cb: CallbackQuery, callback_data: SearchCB, user: User, rt: 
 
 
 @router.callback_query(SearchCB.filter(F.action == "market"))
-async def cb_market(cb: CallbackQuery, callback_data: SearchCB, user: User) -> None:
+async def cb_market(cb: CallbackQuery, callback_data: SearchCB, user: User, monitor: Monitor, settings: Settings) -> None:
     s = await _own(cb, user, callback_data.id)
     if not s:
         return
     idx = MARKET_STEPS.index(s.below_market) if s.below_market in MARKET_STEPS else 0
     value = MARKET_STEPS[(idx + 1) % len(MARKET_STEPS)]
     await repo.update_search(s.id, below_market=value)
-    await _render(cb, s.id, f"Присылать только дешевле рынка на {value}%+" if value else "Присылать все новые")
+    await _render_filters(cb, s.id, user, monitor, settings,
+                          f"Присылать только дешевле рынка на {value}%+" if value else "Присылать все новые")
+
+
+@router.callback_query(SearchCB.filter(F.action == "score"))
+async def cb_score(cb: CallbackQuery, callback_data: SearchCB, user: User, monitor: Monitor, settings: Settings) -> None:
+    s = await _own(cb, user, callback_data.id)
+    if not s:
+        return
+    value = SCORE_STEPS[(SCORE_STEPS.index(s.min_score) + 1) % len(SCORE_STEPS)] if s.min_score in SCORE_STEPS else 0
+    await repo.update_search(s.id, min_score=value)
+    await _render_filters(cb, s.id, user, monitor, settings,
+                          f"🏅 Присылать только с оценкой от {value} из 100" if value else "🏅 Присылать с любой оценкой")
+
+
+@router.callback_query(SearchCB.filter(F.action == "exact"))
+async def cb_exact(cb: CallbackQuery, callback_data: SearchCB, user: User, monitor: Monitor, settings: Settings) -> None:
+    s = await _own(cb, user, callback_data.id)
+    if not s:
+        return
+    spec = search_spec(s)
+    if not spec.get("query"):
+        await cb.answer("Работает для отслеживаний с запросом, созданных в мастере", show_alert=True)
+        return
+    spec["exact"] = not spec.get("exact")
+    await repo.update_search(s.id, spec=json.dumps(spec, ensure_ascii=False))
+    await _render_filters(cb, s.id, user, monitor, settings,
+                          "📐 Другие версии (Pro, Max, Plus…) не пришлю" if spec["exact"] else "📐 Присылать все версии")
+
+
+# --------------------------------------------------------------- 🎛 все фильтры на одном экране
+
+async def filters_view(s: Search, user: User, monitor: Monitor, settings: Settings) -> tuple[str, InlineKeyboardMarkup]:
+    n_in, n_out = parse_words(s.include_words), parse_words(s.exclude_words)
+    common = parse_words(site_prefs(user, s.site or "avito", settings)["stop"])
+    junk = junk_label(s, user, settings)
+    price = W.price_label(s.min_price, s.max_price)
+    spec = search_spec(s)
+    exact = bool(spec.get("exact")) if spec.get("query") and spec.get("cat") != "avtomobili" else None
+    lines = [f"🎛 <b>Фильтры</b> · {escape(s.name)}\n",
+             f"💰 Цена: <b>{price}</b>",
+             f"🧹 Фильтр шлака: <b>{junk}</b>",
+             "🔥 Цена относительно похожих: <b>" + (f"дешевле на {s.below_market}%+" if s.below_market else "любая") + "</b>",
+             "🏅 Оценка объявления: <b>" + (f"от {s.min_score} из 100" if s.min_score else "любая") + "</b>",
+             f"✅ Нужные слова: {escape(', '.join(n_in)[:300]) or 'нет'}",
+             f"🚫 Стоп-слова: {escape(', '.join(n_out)[:300]) or 'нет'}"
+             + (f" + общие: {escape(', '.join(common)[:150])}" if common else "")]
+    car = W.from_json(s.car_filters)
+    if car:
+        lines.append(f"⚙️ Авто: {escape(W.car_label(car))} <i>(меняется в «🧩 Параметры»)</i>")
+    total, passed, reasons = await monitor.preview(s, user)
+    if total:
+        lines.append(f"\n🔬 <b>Проверил на текущей выдаче:</b> из {total} объявлений прошли бы <b>{passed}</b>.")
+        if reasons:
+            lines.append("Отсев: " + ", ".join(f"{escape(k.removeprefix('🧹 '))} — {n}" for k, n in list(reasons.items())[:7]))
+        if total >= 10 and passed <= total * 0.05:
+            lines.append("⚠️ Фильтры очень строгие — почти ничего не проходит. Стоит что-то ослабить.")
+    lines.append("\n<i>🏅 Оценка 0–100 учитывает цену, состояние, продавца, фото и риски. 65+ — хорошие варианты, "
+                 "80+ — только отличные.</i>")
+    return "\n".join(lines), filters_kb(s, junk, price, len(n_in), len(n_out), exact)
+
+
+async def _render_filters(cb: CallbackQuery, search_id: int, user: User, monitor: Monitor, settings: Settings,
+                          note: str = "") -> None:
+    s = await repo.get_search(search_id)
+    if not s:
+        await cb.answer()
+        return
+    text, kb = await filters_view(s, user, monitor, settings)
+    try:
+        await cb.message.edit_text(text, reply_markup=kb, link_preview_options=NO_PREVIEW)
+    except TelegramBadRequest:
+        pass
+    await cb.answer(note)
+
+
+@router.callback_query(SearchCB.filter(F.action == "filters"))
+async def cb_filters(cb: CallbackQuery, callback_data: SearchCB, user: User, monitor: Monitor, settings: Settings) -> None:
+    if await _own(cb, user, callback_data.id):
+        await _render_filters(cb, callback_data.id, user, monitor, settings)
+
+
+@router.callback_query(SearchCB.filter(F.action == "best"))
+async def cb_best(cb: CallbackQuery, callback_data: SearchCB, user: User, monitor: Monitor) -> None:
+    """🏆 Не ждать новых: лучшие объявления из тех, что уже висят."""
+    s = await _own(cb, user, callback_data.id)
+    if not s:
+        return
+    await cb.answer()
+    best = await monitor.best_items(s, user)
+    if not best:
+        await cb.message.answer(f"🏆 В «{escape(s.name)}» сейчас нет объявлений, которые прошли бы ваши фильтры. "
+                                "Посмотрите «🎛 Фильтры» — там видно, что именно их отсеивает.")
+        return
+    lines = [f"🏆 <b>Лучшее сейчас</b> · {escape(s.name)}\n<i>Из последних объявлений этой выдачи, прошли все фильтры.</i>"]
+    kb = InlineKeyboardBuilder()
+    for n, (it, listing, v) in enumerate(best, 1):
+        rate = market_line(listing, v.market)
+        lines.append(f"\n{n}. <b>{v.score.value}/100</b> · <a href=\"{escape(it.url)}\">{escape(it.title[:60])}</a> — "
+                     f"<b>{money(it.price)}</b>" + (f"\n   📊 {rate}" if rate else "")
+                     + (f"\n   ✅ {escape('; '.join(v.score.plus[:3]))}" if v.score.plus else "")
+                     + (f"\n   ⚠️ {escape('; '.join(v.score.minus[:2]))}" if v.score.minus else ""))
+        kb.button(text=f"🔍 {n}", callback_data=ItemCB(action="full", pk=it.id))
+    kb.adjust(5)
+    await cb.message.answer("\n".join(lines), reply_markup=kb.as_markup(), link_preview_options=NO_PREVIEW)
 
 
 @router.callback_query(SearchCB.filter(F.action == "del"))
@@ -359,14 +471,18 @@ async def cb_delok(cb: CallbackQuery, callback_data: SearchCB, user: User) -> No
     await _show_list(cb.message, user, edit=True)
 
 
+WORDS_HELP = ("• <code>скол</code> — вместе с формами: «сколы», «сколов»\n"
+              "• <code>\"pro\"</code> в кавычках — ровно это слово\n"
+              "• <code>256 + синий</code> — нужны оба сразу\n"
+              "• <code>+слово</code> — добавить к списку, <code>-</code> — очистить")
 PROMPTS = {
     "price": (EditSearch.price, "💰 Пришлите диапазон цен, например:\n<code>5000-20000</code>, <code>от 5000</code>, "
                                 "<code>до 20к</code>, <code>до 1.5м</code>\nЧтобы убрать ограничение — <code>-</code>"),
-    "words_in": (EditSearch.words_in, "✅ Пришлите слова через запятую — уведомление придёт, только если в названии "
-                                      "или описании есть <b>хотя бы одно</b>:\n<code>iphone 13, iphone 14</code>\n"
-                                      "Сбросить — <code>-</code>"),
-    "words_out": (EditSearch.words_out, "🚫 Пришлите стоп-слова через запятую — такие объявления не придут:\n"
-                                        "<code>копия, разбит, на запчасти, обмен, витрина</code>\nСбросить — <code>-</code>"),
+    "words_in": (EditSearch.words_in, "✅ <b>Нужные слова</b> — через запятую. Пришлю, только если в названии или описании есть "
+                                      "<b>хотя бы одно</b>:\n<code>256, 512</code>\n\n" + WORDS_HELP),
+    "words_out": (EditSearch.words_out, "🚫 <b>Стоп-слова</b> — через запятую. Такие объявления не придут:\n"
+                                        "<code>витрина, скол, восстановленный</code>\n"
+                                        "Понимаю отрицания: «без сколов» — придёт, «есть скол» — нет.\n\n" + WORDS_HELP),
     "rename": (EditSearch.rename, "✏️ Пришлите новое название"),
 }
 
@@ -380,6 +496,9 @@ async def cb_prompt(cb: CallbackQuery, callback_data: SearchCB, user: User, stat
     await state.set_state(st)
     await state.update_data(search_id=s.id)
     await cb.answer()
+    current = {"words_in": s.include_words, "words_out": s.exclude_words}.get(callback_data.action)
+    if current:
+        text += f"\n\nСейчас: <code>{escape(current[:500])}</code>"
     await cb.message.answer(text, reply_markup=cancel_menu())
 
 
@@ -391,8 +510,38 @@ async def _finish_edit(message: Message, state: FSMContext, search_id: int, note
         await search_card_message(message, s)
 
 
-async def apply_price(s: Search, lo: int | None, hi: int | None) -> None:
-    """Цена — и фильтр, и (для отслеживаний из мастера) параметр самой выдачи."""
+async def _finish_filters(message: Message, state: FSMContext, search_id: int, user: User, monitor: Monitor,
+                          settings: Settings, note: str, refresh: bool = False) -> None:
+    await state.clear()
+    s = await repo.get_search(search_id)
+    if s and refresh and s.is_active:         # цена поменяла саму выдачу — сразу запомним новую
+        await message.answer(note + "\n⏳ Обновляю выдачу…", reply_markup=main_menu())
+        await monitor.check_now(search_id, quiet=True)
+        s = await repo.get_search(search_id)
+    else:
+        await message.answer(note, reply_markup=main_menu())
+    if s:
+        text, kb = await filters_view(s, user, monitor, settings)
+        await message.answer(text, reply_markup=kb, link_preview_options=NO_PREVIEW)
+
+
+def _merge_words(old: str | None, text: str, reset: bool) -> str:
+    """«+слово» дополняет список, обычный ввод заменяет его."""
+    if reset:
+        return ""
+    words = parse_words(text.lstrip("+"))
+    if text.startswith("+"):
+        words = [*parse_words(old), *words]
+    out = ""
+    for w in dict.fromkeys(words):              # обрезаем по границе слова, а не посередине
+        if len(out) + len(w) + 2 > 500:
+            break
+        out += (", " if out else "") + w
+    return out
+
+
+async def apply_price(s: Search, lo: int | None, hi: int | None) -> bool:
+    """Цена — и фильтр, и (для отслеживаний из мастера) параметр самой выдачи. True — выдача изменилась."""
     fields: dict = {"min_price": lo, "max_price": hi}
     spec = W.from_json(s.spec)
     if spec:
@@ -400,12 +549,13 @@ async def apply_price(s: Search, lo: int | None, hi: int | None) -> None:
         url = W.build_url(spec)
         fields["spec"] = json.dumps(spec, ensure_ascii=False)
         if url != s.url:
-            fields.update(url=url, initialized=False, next_check_at=repo.utcnow())
+            fields.update(url=url, initialized=False, next_check_at=repo.utcnow() + timedelta(minutes=2))
     await repo.update_search(s.id, **fields)
+    return "url" in fields
 
 
 @router.message(StateFilter(EditSearch), F.text, ~F.text.in_(MENU_BUTTONS))
-async def edit_value(message: Message, state: FSMContext, user: User) -> None:
+async def edit_value(message: Message, state: FSMContext, user: User, monitor: Monitor, settings: Settings) -> None:
     data = await state.get_data()
     search_id = data.get("search_id")
     s = await repo.get_search(search_id, user.id) if search_id else None
@@ -423,16 +573,14 @@ async def edit_value(message: Message, state: FSMContext, user: User) -> None:
         except ValueError:
             await message.answer("Не понял диапазон. Пример: <code>5000-20000</code>")
             return
-        await apply_price(s, lo, hi)
-        await _finish_edit(message, state, s.id, f"💰 Цена: {W.price_label(lo, hi)}")
+        changed = await apply_price(s, lo, hi)
+        await _finish_filters(message, state, s.id, user, monitor, settings, f"💰 Цена: {W.price_label(lo, hi)}", changed)
     elif current == EditSearch.words_in.state:
-        words = "" if reset else ", ".join(parse_words(text))[:500]
-        await repo.update_search(s.id, include_words=words)
-        await _finish_edit(message, state, s.id, "✅ Нужные слова сохранены")
+        await repo.update_search(s.id, include_words=_merge_words(s.include_words, text, reset))
+        await _finish_filters(message, state, s.id, user, monitor, settings, "✅ Нужные слова сохранены")
     elif current == EditSearch.words_out.state:
-        words = "" if reset else ", ".join(parse_words(text))[:500]
-        await repo.update_search(s.id, exclude_words=words)
-        await _finish_edit(message, state, s.id, "🚫 Стоп-слова сохранены")
+        await repo.update_search(s.id, exclude_words=_merge_words(s.exclude_words, text, reset))
+        await _finish_filters(message, state, s.id, user, monitor, settings, "🚫 Стоп-слова сохранены")
     elif current == EditSearch.rename.state:
         await repo.update_search(s.id, name=text[:60] or s.name)
         await _finish_edit(message, state, s.id, "✏️ Название изменено")

@@ -1,20 +1,18 @@
 """🧹 Фильтр шлака: отсеивает мусорные объявления до того, как они попадут в уведомления.
 
-Каждое правило объяснимо: бот запоминает причину отсева, и её видно в «🧹 Отсеянное».
-Для Авито и Дрома свои наборы правил и свои уровни строгости; у любого отслеживания можно задать собственный набор.
+Три принципа:
+1. Каждое правило объяснимо: причина отсева сохраняется и видна в «🗑 Отсеяно», любое объявление можно вернуть.
+2. Слова понимаются в контексте (см. lang.py): «не в залоге» и «брал в кредит» — не повод прятать объявление.
+3. Для магазинов и салонов нужны УЛИКИ, а не одно слово: один сильный признак или два слабых.
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from difflib import SequenceMatcher
 
 from ..avito.parser import Listing
 from .cars import is_damaged
-
-
-def _rx(*patterns: str) -> re.Pattern:
-    return re.compile("|".join(patterns), re.I)
+from .lang import affirmed, count_affirmed, first_hit, missing_tokens, norm, query_tokens, rx, variants_in
 
 
 @dataclass(frozen=True)
@@ -23,52 +21,69 @@ class Rule:
     label: str        # коротко, для кнопки
     hint: str         # что именно отсеивается
     sites: tuple[str, ...]
+    reason: str       # что увидит пользователь в «Отсеяно»
 
 
+_ALL = ("avito", "drom")
+_CARS = ("drom", "avito_auto")
 RULES: dict[str, Rule] = {r.key: r for r in [
-    Rule("scam", "🕵️ Мошенники", "предоплата, «пишите в WhatsApp/Telegram», «я в другом городе», оплата по ссылке",
-         ("avito", "drom")),
-    Rule("noprice", "❓ Без цены / цена-заглушка", "«цена не указана», 1 ₽, 123 ₽, 9 999 999 ₽", ("avito", "drom")),
-    Rule("repost", "♻️ Перевыложенные", "то же объявление выложили заново (то же название, цена и место)",
-         ("avito", "drom")),
-    Rule("dupe", "🔁 Повторы из других поисков", "уже присылал в другом вашем отслеживании", ("avito", "drom")),
-    Rule("wanted", "🙋 «Куплю», выкуп, услуги", "«куплю», «выкуп», «скупка», ремонт и услуги вместо продажи",
-         ("avito", "drom")),
-    Rule("accessory", "🧩 Аксессуары вместо товара", "чехлы, стёкла, коробки, запчасти, муляжи — когда ищете сам товар",
-         ("avito",)),
-    Rule("rent", "🔑 Аренда вместо продажи", "«сдам», «аренда», «прокат» в поиске покупки", ("avito",)),
-    Rule("swap", "🔄 Только обмен", "«только обмен», «меняю на…» без продажи", ("avito", "drom")),
-    Rule("shops", "🏪 Магазины и перекупы", "компании, «в наличии», опт, рассрочка, trade-in, «реквизиты проверены»",
-         ("avito",)),
-    Rule("relevance", "🎯 Не по запросу", "в названии нет слов из вашего запроса (Авито подмешивает похожее)",
-         ("avito",)),
-    Rule("cheap", "🎣 Подозрительно дёшево", "цена в 2,5+ раза ниже медианы — частая приманка мошенников",
-         ("avito", "drom")),
-    Rule("dealers", "🏢 Автосалоны и кредит", "салоны, дилеры, кредит, trade-in, «одобрение 99%»", ("drom", "avito_auto")),
-    Rule("docs", "📄 Проблемы с документами", "без ПТС/документов, запрет, арест, залог, не растаможен",
-         ("drom", "avito_auto")),
-    Rule("damaged", "💥 Битые и не на ходу", "битые, после ДТП, не на ходу, на запчасти, утопленники",
-         ("drom", "avito_auto")),
-    Rule("auction", "🚢 Под заказ", "«под заказ», аукционы, «без пробега по РФ», из-за рубежа", ("drom", "avito_auto")),
-    Rule("rhd", "↩️ Правый руль", "автомобили с правым рулём", ("drom", "avito_auto")),
-    Rule("nophoto", "🖼 Без фото", "объявления без фотографий в выдаче", ("avito", "drom")),
+    Rule("scam", "🕵️ Мошенники", "предоплата, увод в мессенджер, «я в другом городе», оплата по ссылке", _ALL,
+         "признаки мошенничества"),
+    Rule("noprice", "❓ Без цены / заглушка", "«цена не указана», 1 ₽, 123 ₽, 1 111 111 ₽", _ALL, "без цены / цена-заглушка"),
+    Rule("repost", "♻️ Перевыложенные", "то же объявление выложили заново (название, цена и место те же)", _ALL,
+         "перевыложено"),
+    Rule("dupe", "🔁 Повторы", "уже присылал в другом вашем отслеживании", _ALL, "уже присылал в другом поиске"),
+    Rule("wanted", "🙋 «Куплю», услуги", "«куплю», «выкуп», «скупка», ремонт и услуги вместо продажи", _ALL,
+         "«куплю» / выкуп / услуги"),
+    Rule("accessory", "🧩 Аксессуары", "чехлы, дисплеи, коробки, запчасти, муляжи — когда ищете сам товар", ("avito",),
+         "аксессуар/запчасть, а не сам товар"),
+    Rule("copy", "🎭 Копии и реплики", "«копия», «реплика», «1:1», «люкс» вместо оригинала", ("avito",), "копия / реплика"),
+    Rule("locked", "🔒 Заблокированные", "iCloud lock, забытый пароль, «на обход»", ("avito",), "заблокированное устройство"),
+    Rule("broken", "💔 Неисправные", "не включается, разбит, залит, на запчасти", ("avito",), "неисправное / на запчасти"),
+    Rule("rent", "🔑 Аренда", "«сдам», «аренда», «прокат» в поиске покупки", ("avito",), "аренда, а не продажа"),
+    Rule("swap", "🔄 Только обмен", "«только обмен», «меняю на…» без продажи", _ALL, "только обмен"),
+    Rule("shops", "🏪 Магазины, перекупы", "компании, опт, рассрочка, trade-in, «все цвета в наличии»", ("avito",),
+         "магазин / перекуп"),
+    Rule("relevance", "🎯 Не по запросу", "в названии нет слов из вашего запроса (Авито подмешивает похожее)", ("avito",),
+         "не по запросу"),
+    Rule("variant", "📐 Другая версия", "ищете iPhone 13 — не присылать 13 Pro, 13 mini; RTX 3060 — не 3060 Ti",
+         ("avito",), "другая версия модели"),
+    Rule("cheap", "🎣 Слишком дёшево", "в 2,5+ раза дешевле таких же — частая приманка мошенников", _ALL,
+         "подозрительно дёшево"),
+    Rule("dealers", "🏢 Автосалоны, кредит", "салоны, дилеры, кредит, trade-in, «одобрение 99%»", _CARS,
+         "автосалон / кредит"),
+    Rule("docs", "📄 Документы", "без ПТС, запрет, арест, залог, не растаможен", _CARS, "проблемы с документами"),
+    Rule("damaged", "💥 Битые, не на ходу", "после ДТП, не на ходу, на запчасти, утопленники", _CARS, "битый / не на ходу"),
+    Rule("auction", "🚢 Под заказ", "«под заказ», «привезём», «без пробега по РФ»", _CARS, "под заказ / аукцион"),
+    Rule("rhd", "↩️ Правый руль", "автомобили с правым рулём", _CARS, "правый руль"),
+    Rule("nophoto", "🖼 Без фото", "объявления без фотографий", _ALL, "без фото"),
 ]}
+RULE_BY_REASON = {r.reason: r.key for r in RULES.values()}
 
 LEVELS = ("off", "base", "strict")
 LEVEL_TITLES = {"off": "выключен", "base": "базовый", "strict": "строгий", "custom": "свой набор"}
+_AV_BASE = {"scam", "noprice", "repost", "dupe", "wanted", "accessory", "copy", "locked", "rent"}
+_DR_BASE = {"scam", "noprice", "repost", "dupe", "wanted", "docs"}
 PRESETS: dict[str, dict[str, frozenset[str]]] = {
     "avito": {
         "off": frozenset(),
-        "base": frozenset({"scam", "noprice", "repost", "dupe", "wanted", "accessory", "rent"}),
-        "strict": frozenset({"scam", "noprice", "repost", "dupe", "wanted", "accessory", "rent", "swap", "shops",
-                             "relevance", "cheap", "dealers", "docs", "damaged", "auction"}),
+        "base": frozenset(_AV_BASE),
+        "strict": frozenset(_AV_BASE | {"broken", "swap", "shops", "relevance", "cheap", "dealers", "docs", "damaged",
+                                        "auction"}),
     },
     "drom": {
         "off": frozenset(),
-        "base": frozenset({"scam", "noprice", "repost", "dupe", "wanted", "docs"}),
-        "strict": frozenset({"scam", "noprice", "repost", "dupe", "wanted", "docs", "swap", "cheap", "dealers",
-                             "damaged", "auction"}),
+        "base": frozenset(_DR_BASE),
+        "strict": frozenset(_DR_BASE | {"swap", "cheap", "dealers", "damaged", "auction"}),
     },
+}
+# Наборы прошлой версии: если у пользователя сохранён такой список, это «базовый»/«строгий», а не «свой набор» —
+# новые правила подключатся сами
+_OLD_BASE = {"scam", "noprice", "repost", "dupe", "wanted", "accessory", "rent"}
+LEGACY_PRESETS: dict[str, dict[str, set[str]]] = {
+    "avito": {"base": _OLD_BASE, "strict": _OLD_BASE | {"swap", "shops", "relevance", "cheap", "dealers", "docs",
+                                                        "damaged", "auction"}},
+    "drom": {},
 }
 DEFAULT_LEVEL = "strict"
 
@@ -92,166 +107,155 @@ def level_of(site: str, rules: set[str]) -> str:
 
 # --------------------------------------------------------------- признаки
 
-SCAM_RE = _rx(
-    r"только\s+(по\s+)?предоплат", r"(полн\w*|100\s?%)\s+предоплат", r"предоплат\w*\s+(100|полн)",
-    r"я\s+(сейчас\s+)?(нахожусь\s+)?в\s+другом\s+город", r"сейчас\s+не\s+в\s+город",
-    r"оплат\w*\s+(по|через)\s+ссылк", r"скин(ьте|у)\s+ссылк", r"отправлю\s+(только\s+)?после\s+(полной\s+)?оплат",
-    r"(вышлю|отправлю)\s+\w*\s*(сдэк|почт\w*|транспортн)\w*\s+(после|по)\s+предоплат",
+SCAM_RE = rx(
+    r"(?:только|нужна|требуется|обязательн\w+|полн\w+|100\s?%)\s+(?:по\s+)?предоплат", r"предоплат\w*\s+(?:100|полн|обязат|за\s+брон)",
+    r"\bбронь?\w*\s+(?:по|за|через|после)\s+(?:предоплат|перевод|оплат)", r"\bвн(?:ести|есите|осите)\s+(?:предоплат|залог\s+за\s+брон)",
+    r"\bв\s+другом\s+город", r"сейчас\s+не\s+в\s+город", r"оплат\w*\s+(?:по|через)\s+ссылк",
+    r"(?:скин|пришл|отправл)\w*\s+(?:вам\s+)?ссылк", r"(?:отправ|вышл)\w*\s+(?:\w+\s+){0,2}(?:только\s+)?после\s+(?:полной\s+|100\s?%\s+)?(?:пред)?оплат",
+    r"(?:вышлю|отправлю)\s+(?:\w+\s+){0,2}по\s+предоплат", r"\bоплата\s+только\s+(?:переводом|на\s+карт)",
 )
 # Уход в мессенджеры — признак мошенника на Авито (там общение в чате площадки), но норма на Дроме
-MESSENGER_RE = _rx(
-    r"(пиш(ите|и)|звоните|связь|писать)\s+(только\s+)?(в|на)\s+(whats\s?app|ватс\s?ап|вотс\s?ап|вацап|телеграм|telegram|"
-    r"\btg\b|тг\b|вайбер|viber|почту)",
-    r"(whats\s?app|ватсап|вотсап|telegram|телеграм)\s*[:+@]?\s*\+?\d", r"\bt\.me/", r"wa\.me/",
+_MSG = r"(?:whats?\s?app|ватс\s?апп?|вотс\s?апп?|вацап\w*|воцап|телеграмм?\w*|telegram|\btg\b|\bтг\b|\bтелег[уе]\b|вайбер|viber)"
+MESSENGER_RE = rx(
+    rf"\b(?:пиш|звон|связ|писать|отвеча|общени|вопрос|жду|контакт)\w*\s+(?:[\w-]+\s+){{0,2}}(?:в|на)\s+(?:{_MSG}|max\b|макс\b)",
+    rf"{_MSG}\s*[:+@—-]*\s*(?:\+?\d[\d\s()-]{{6,}}|@\w+)", r"\bt\.me/", r"\bwa\.me/",
 )
-WANTED_RE = _rx(
-    r"^\s*(куплю|скупаю|скупка|выкуп(аю|им)?|ищу|приму|возьму|нужен|нужна|требуется)\b", r"\bкуплю\b",
-    r"\bсрочный\s+выкуп", r"\bвыкуп\s+(авто|телефон|техник|айфон|iphone)", r"\bскупка\b",
-    r"^\s*(ремонт|услуги|прошивк|разблокировк|диагностик|замена|установк)\w*\b", r"\bремонт\s+(телефон|iphone|айфон|ноутбук|техник)",
-    r"\bпод\s+выкуп\b",
+WANTED_RE = rx(
+    r"^\s*(?:куплю|скупаю|скупка|выкуп(?:аю|им)?|ищу|приму|возьму|нужен|нужна|требуется)\b", r"\bкуплю\b",
+    r"\bсрочный\s+выкуп", r"\bвыкуп\s+(?:авто|машин|телефон|техник|айфон|iphone)", r"\bскупка\b",
+    r"^\s*(?:ремонт|услуги|прошивка|разблокировка|диагностика|замена|установка|настройка|чистка|доставка|сборка|перетяжка|изготовление|пошив|реставрация|вывоз)\b(?!\s*набор)",
+    r"\bремонт\s+(?:телефон|iphone|айфон|ноутбук|техник)", r"\bпод\s+выкуп\b",
 )
-RENT_RE = _rx(r"^\s*сда(м|ю|ется)\b", r"\bв\s+аренду\b", r"^\s*аренда\b", r"\bпрокат\b", r"\bпосуточно\b",
-              r"\bаренда\s+(авто|телефон|техник|приставк|ps|игр)")
-SWAP_RE = _rx(r"только\s+(на\s+)?обмен", r"^\s*(меняю|обменяю|обмен)\b", r"продажи\s+нет")
-SHOP_RE = _rx(
-    r"реквизиты\s+проверены", r"\bв\s+наличии\s+(все|любые|много|разные)", r"\bоптом\b", r"\bопт\s+(и\s+)?розниц",
-    r"\bнаш\w*\s+магазин", r"\bв\s+нашем\s+(магазине|салоне|сервисе|шоуруме)", r"интернет-магазин",
-    r"\bмагазин\s+(электроники|техники|телефонов|смартфонов|айфонов|apple|одежды|обуви)",
-    r"\bрассрочк", r"\btrade[\s-]?in\b|трейд[\s-]?ин", r"(возможн\w*|оформ\w*|продаж\w*)\s+в\s+кредит",
-    r"кредит\s+(от|без)\s", r"гаранти\w+\s+(от\s+)?(магазин|сервис)",
-    r"гаранти\w*\s+\d+\s*(дн|мес|год)\w*\s+от\s+нас", r"большой\s+выбор", r"\bширокий\s+ассортимент", r"\bшоурум",
-    r"\bдоставка\s+по\s+(всей\s+)?(росси|рф)\b", r"\bскидк\w+\s+(при|для)\s+(покупк|постоянн|оптов)", r"\bООО\b",
-    r"\bИП\s+[А-ЯЁ]", r"сервисный\s+центр", r"комиссионн", r"ломбард", r"\bработаем\s+(с|без)\s+выходн",
-    r"\bновые\s+и\s+б/?у\b", r"\bвсе\s+(цвета|модели|объ[её]мы)\s+в\s+наличии",
+RENT_RE = rx(r"^\s*сда(?:м|ю|ется)\b", r"\bв\s+аренду\b", r"\bаренда\b", r"^\s*прокат\b|\b(?:в|на)\s+прокат\b", r"\bпосуточно\b")
+SWAP_RE = rx(r"\bтолько\s+(?:на\s+)?обмен\b", r"\A\s*(?:меняю|обменяю|обмен)\b", r"\bпродажи\s+нет\b", r"\bменяю\s+на\b(?!.*прода)",
+             r"\bне\s+прода(?:ю|жа)[\s,]+(?:а\s+)?(?:только\s+)?(?:меня|обмен)")
+
+# --- магазины: сильные признаки (хватит одного) и слабые (нужно два)
+SHOP_STRONG = [rx(p) for p in (
+    r"реквизиты\s+проверены", r"\bв\s+наличии\s+(?:все|любые|много|разные|более|большо)", r"\bвсе\s+(?:цвета|модели|объемы)\b",
+    r"\bоптом\b|\bопт\s+(?:и\s+|от\s+)", r"\b(?:наш\w*|нашем|нашего)\s+(?:магазин|салон|сервис|шоурум|склад|офис)",
+    r"интернет-?\s?магазин", r"^\s*магазин\b|\bмагазин\s+(?:электроники|техники|телефонов|смартфонов|айфонов|apple|одежды|обуви|«)",
+    r"\bрассрочк", r"\btrade[\s-]?in\b|\bтрейд[\s-]?ин", r"(?:возможн\w*|оформ\w*|продаж\w*|покупк\w*)\s+в\s+кредит", r"\bкредит\s+(?:от|без)\s",
+    r"\bгаранти\w+\s+(?:\d+\s*\w+\s+)?от\s+(?:нас|магазина)\b|\b(?:даем|предоставляем|наша)\s+гаранти", r"\bбольшой\s+выбор",
+    r"\bширокий\s+ассортимент|\bассортимент\w*\b", r"\bшоурум", r"\bработаем\s+(?:с|без|ежедневно)\b", r"\bновые\s+и\s+б/?у\b",
+    r"уточня\w+\s+(?:\w+\s+)?наличи", r"\b(?:скупаем|выкупаем|принимаем\s+в\s+зачет|выкупим)\b", r"\bнаши\s+(?:менеджер|мастер|специалист|цены)",
+    r"\bмы\s+(?:предлагаем|продаем|являемся|гарантируем|работаем)", r"\bпод\s+заказ\s+(?:любы|за\s+\d)",
+)]
+SHOP_WEAK = [rx(p) for p in (
+    r"\bООО\b", r"(?-i:\bИП\s+[А-ЯЁ])", r"\bв\s+наличии\b", r"\bдоставка\s+по\s+(?:всей\s+)?(?:росси|рф)", r"сервисный\s+центр\b",
+    r"\bкомиссионн", r"\bломбард\b", r"\bскидк\w+\s+(?:постоянн|оптов|от\s+\d|до\s+\d)", r"\bгаранти\w+\s+\d+\s*(?:дн|мес|год)",
+    r"\bменеджер", r"\b(?:график|часы|режим)\s+работы|\bежедневно\s+с\s+\d", r"\bцена\s+(?:указана\s+)?за\s+наличн|при\s+оплате\s+наличн",
+    r"\bакция\b", r"\bкаждый\s+(?:аппарат|телефон|товар)", r"\bу\s+нас\b", r"\bпредпродажн", r"\bдругие\s+(?:модели|товары)\s+в\s+(?:профил|магазин)",
+    r"\bпроверен\w*\s+магазин", r"\bбезналичн|\bс\s+ндс\b", r"\bнизк\w+\s+цен",
+)]
+# --- автосалоны
+DEALER_STRONG = [rx(p) for p in (
+    r"\bавтосалон", r"\bдилерск\w+\s+центр", r"\bофициальный\s+дилер\b", r"\bмы\s+официальн",
+    r"(?:возможн\w*|оформ\w*|покупк\w*|продаж\w*)\s+в\s+кредит", r"\bкредит\s+(?:от|без|под|за)\s|\bкредит\s+\d", r"\bавтокредит",
+    r"\bнаш\w*\s+(?:салон|автосалон|дилерск|стоянк|площадк)", r"\bрассрочк", r"\btrade[\s-]?in\b|\bтрейд[\s-]?ин", r"\bодобрени\w*\s+(?:\w+\s+)?\d+\s*%",
+    r"без\s+первоначальн|первоначальн\w+\s+взнос", r"\bлизинг", r"\bспецпредложени", r"\bвыгод\w+\s+(?:до\s+)?\d",
+    r"\bскидк\w+\s+(?:до\s+|от\s+)?\d{2,}", r"гаранти\w+\s+юридическ", r"\bкомиссионн\w+\s+(?:продаж|автомоб|площад|магазин)", r"\bавтоцентр|\bавтохаус|\bавтомолл",
+    r"обмен\s+на\s+ваш\w*\s+авто", r"\b(?:более|свыше)\s+\d+\s+(?:авто|машин)", r"\bмы\s+(?:предлагаем|продаем|работаем|профессиональн)",
+)]
+DEALER_WEAK = [rx(p) for p in (
+    r"\bООО\b", r"\bв\s+наличии\b", r"\bменеджер", r"\b(?:график|часы|режим)\s+работы|\bежедневно\s+с\s+\d", r"\bкредит", r"\bакция\b",
+    r"\bпредпродажн", r"\bдиагностик\w+\s+по\s+\d+", r"\bмоторс\b", r"\bс\s+ндс\b", r"\bу\s+нас\b", r"\bуточня\w+\s+наличи", r"\bкомиссионн",
+)]
+DOCS_RE = rx(
+    r"\bбез\s+(?:документ|птс|эптс|доков)", r"\bдокумент\w*\s+(?:утер|нет\b|отсутству|у\s+банка)", r"\bнет\s+(?:птс|документ)",
+    r"\bптс\s+(?:утер|нет\b|отсутству|у\s+банка)", r"\bзапрет\w*\s+(?:на\s+)?рег", r"\b(?:под\s+)?арест", r"\bв\s+залоге\b",
+    r"\bзалог\w*\s+(?:банк|у\s+банка)", r"\bне\s+растамож", r"\bбез\s+растаможк", r"\bна\s+учете?\s+не\s+стоит", r"\bне\s+на\s+учете",
+    r"\b(?:под|на)\s+утилиз|\bутилизирован|\bутил\w*\s+(?:сбор\s+)?не\s+(?:уплачен|оплачен)", r"\bкрасный\s+птс", r"\bабхаз|\bармянск\w*\s+учет",
+    r"\bбез\s+права\s+(?:регистрац|постановк)", r"\bпоставить\s+на\s+учет\s+(?:нельзя|невозможно)",
 )
-DEALER_RE = _rx(
-    # Только то, что пишет сам продавец-салон; «обслуживалась у дилера» и «брал в кредит» пишут и частники
-    r"автосалон", r"\bдилерск\w+\s+центр", r"\bофициальн\w+\s+дилер\s+[A-ZА-ЯЁ«\"]", r"\bмы\s+официальн",
-    r"(возможн\w*|оформ\w*|покупк\w*\s+в|продаж\w*)\s+в\s+кредит", r"кредит\s+(от|без)\s", r"\bкредит\s+\d",
-    r"автокредит", r"\bнаш\w*\s+(салон|автосалон|дилерск)", r"\bв\s+наш(ем|ий)\s+салон",
-    r"\bрассрочк", r"\btrade[\s-]?in\b|трейд[\s-]?ин", r"одобрени\w*\s+\d+\s*%", r"без\s+первоначальн",
-    r"первоначальн\w+\s+взнос", r"\bлизинг", r"спецпредложени", r"\bвыгода\s+(до\s+)?\d", r"скидк\w+\s+(при|до)\s+\d?",
-    r"гарантия\s+юридическ", r"комиссионн", r"\bООО\b", r"\bавтоцентр", r"\bавтохаус", r"\bавтомолл", r"\bмоторс\b",
-    r"\bв\s+наличии\s+в\s+(салоне|автосалоне)", r"обмен\s+на\s+ваш\s+автомобил",
+# «Машина из Японии, в РФ с 2018», «есть аукционный лист» — нормальная машина; отсеиваем то, что ещё надо заказывать и везти
+AUCTION_RE = rx(r"\b(?:авто\w*|машин\w*|привоз\w*|привез\w*|доставк\w*|поставк\w*|заказ)\s+(?:\w+\s+){0,2}под\s+заказ", r"\A[^\n]*под\s+заказ",
+                r"\bпод\s+заказ\s+(?:из|с|от|любы|за)\b", r"\bпредзаказ", r"\bподбер[еу]\w*\s+(?:\w+\s+){0,2}(?:с|на)\s+аукцион",
+                r"\bбез\s+пробега\s+по\s+(?:рф|росси|снг)", r"\b(?:авто\w*|машин\w*|сейчас|уже)\s+в\s+пути\b|,\s*в\s+пути\b", r"\bпривезем\b|\bпригоним\b",
+                r"\bдоставка\s+из\s+(?:япони|коре|кита|оаэ|сша|европ|грузи)", r"\bдоставим\s+(?:из|в\s+ваш)", r"\bстоимость\s+(?:\w+\s+)?под\s+ключ")
+RHD_RE = rx(r"\bправый\s+руль", r"\bправорук", r"\bруль\s*[:—-]?\s*прав")
+
+COPY_RE = rx(r"\bреплик", r"\bлюкс\s*(?:копи|качеств)|\blux\s*(?:copy|копи|качеств)|качеств\w+\s+(?:люкс|lux)", r"\b1\s?:\s?1\b|\bодин\s+в\s+один\b",
+             r"\bкопи[яиюе]\b(?!\s+(?:чек|птс|паспорт|документ|договор|сертифик|стс|накладн|гарант|ключ|вин|vin))", r"\bподделк", r"\bпаль\b",
+             r"\bне\s+оригинал(?:ьн\w+)?\b(?!\w*\s+(?:заряд|кабел|короб|чехл|наушн|экран|диспл|акб|аккум))")
+LOCKED_RE = rx(r"\b(?:icloud|айклауд)\w*\s*-?\s*(?:lock|лок|блок)", r"\bзаблокирован\w*", r"\bзалочен\w*\s+(?:на\s+)?(?:icloud|айклауд|аккаунт|оператор)?",
+               r"\bна\s+(?:чуж\w+\s+)?(?:icloud|айклауд)\w*\b", r"\bне\s+отвяз", r"\bпарол\w+\s+(?:неизвест|забы|не\s+зна)|\bзабы\w+\s+парол",
+               r"\b(?:bypass|байпас)|\bобход\w*\s+(?:активац|icloud|айклауд|блокиров)", r"\bактивационн\w+\s+блок|\bfrp\b")
+BROKEN_RE = rx(r"\bна\s+(?:запчаст|детал)", r"\bпо\s+запчаст", r"\bдонор\b", r"\bне\s+(?:включа|работа|заряжа|загружа|запуска)(?:ет|ют)\w*",
+               r"\bзалит(?:а|о|ый|ая)?\b", r"\bутоп(?:лен|ленник)\w*", r"\bразбит\w*", r"\bнерабоч", r"\bнеисправ(?:ен|на|но|ный|ная|ное|ные)\b",
+               r"\bпод\s+(?:восстановлен|ремонт|разбор)", r"\bв\s+(?:разбор|ремонт\s+или)", r"\bтребу\w+\s+(?:\w+\s+)?ремонт", r"\bсгорел|\bумер(?:ла|ло)?\b")
+
+# Аксессуары — если слово стоит ДО названия товара, это не сам товар («Чехол iPhone 13»), а после — подарок к нему
+ACCESSORY_RE = rx(
+    r"\bчехл?(?:ол|ы|а|ов)?\b", r"\bстекл[оа]\b", r"\bпленк", r"\bбампер", r"\bкейс\b", r"\bкоробк[аи]\b", r"\bпуст\w+\s+коробк",
+    r"\bзарядк|\bзарядн\w+\s+(?:устройств|блок)", r"\bкабель", r"\bшнур\b", r"\bадаптер", r"\bпереходник", r"\bблок\s+питания",
+    r"\bдиспле\w*\b", r"\bэкран\b", r"\bматриц[аы]\b", r"\bтачскрин", r"\bаккумулятор", r"\bакб\b", r"\bбатаре[яи]\b", r"\bшлейф", r"\bкорпус\b",
+    r"\bрамк[аи]\b", r"\b(?:задн\w+\s+)?крышк[аи]\b", r"\bмуляж", r"\bмакет\b", r"\bзапчаст", r"\bразборк?[аеу]?\b", r"\bплат[аы]\b", r"\bдержател", r"\bподставк",
+    r"\bкронштейн", r"\bремеш(?:ок|ки)|\bбраслет\b", r"\bнаклейк", r"\bскин\b", r"\bаккаунт\b", r"\bгидрогел",
+    r"\bсим[\s-]?лот|\bлоток\s+сим", r"\b(?:камер[аы]|динамик|кнопк[аи]|наушник\w*|модул[ьи]|антенн[аы]|вибромотор|микрофон|клавиатур[аы]|кулер|"
+    r"петл[яи]|радиатор|фар[аы]|дверь|капот|крыло|двигатель|колес[ао]|диск[иа]?|шин[аы]|коврик\w*|накладк\w*|игр[аыу]|геймпад|джойстик|сумк[аи])"
+    r"\s+(?:для|на|от|к|из)\b",
 )
-DOCS_RE = _rx(
-    r"без\s+(документ|птс|эптс|док(ов|ументов)?\b)", r"документ\w*\s+(утерян|нет|отсутству)", r"\bнет\s+(птс|документ)",
-    r"птс\s+(утерян|нет|отсутству)", r"\bзапрет\w*\s+(на\s+)?(рег|регистрац)", r"\bарест", r"\bв\s+залоге\b",
-    r"\bзалог\s+(банк|у\s+банка)", r"не\s+растамож", r"без\s+растаможки", r"на\s+учёте\s+не\s+стоит|на\s+учете\s+не\s+стоит",
-    r"\bне\s+на\s+учёте|\bне\s+на\s+учете", r"\bснят\w*\s+с\s+учёта\s+(на\s+)?утил|утилизац", r"\bкрасный\s+птс",
-    r"\bабхаз", r"\bармянск\w*\s+учёт|армянск\w*\s+учет", r"\bбез\s+права\s+(регистрац|постановк)",
-)
-# «Машина из Японии, в РФ с 2018» — нормальная машина; отсеиваем только то, что ещё надо заказывать/везти
-AUCTION_RE = _rx(r"под\s+заказ", r"\bаукцион", r"без\s+пробега\s+по\s+(рф|росси)", r"\bв\s+пути\b",
-                 r"\bпривез[её]м\b", r"\bпригоним\b", r"\bдоставка\s+из\s+(японии|кореи|китая|оаэ|сша|европы)",
-                 r"\bдоставим\s+(из|в\s+ваш)")
-RHD_RE = _rx(r"правый\s+руль", r"\bправорук", r"\bправый\b(?=.*\bруль)")
+_CAR_PARTS_RE = rx(r"\b(?:двигатель|мотор|двс|акпп|мкпп|кпп|вариатор|коробка\s+передач|бампер|капот|крыло|дверь|фар[аы]|радиатор|стартер|генератор|"
+                   r"диск[иа]|шин[аы]|колеса|резина|коврик\w*|чехл\w*|магнитол\w*|запчаст\w*|турбин\w*|редуктор|подвеск\w*|глушитель|зеркал[оа]|салон)\b")
 
-# Аксессуары — если их нет в самом запросе, а в названии есть, это не тот товар
-ACCESSORY_RE = _rx(
-    r"\bчехл?(ол|ы|а|ов)?\b", r"\bстекл[оа]\b", r"\bзащитн\w+\s+(стекл|плён|плен)", r"\bпл[её]нк", r"\bбампер",
-    r"\bкейс\b", r"\bкоробк[аи]\s+(от|из-под|под)", r"\bпустая\s+коробк", r"\bзарядк|\bзарядн\w+\s+(устройств|блок)",
-    r"\bкабель", r"\bшнур\b", r"\bадаптер", r"\bблок\s+питания", r"\bдисплей\s+(для|на)\b", r"\bэкран\s+(для|на)\b",
-    r"\bаккумулятор\s+(для|на)\b", r"\bакб\s+(для|на)\b", r"\bшлейф", r"\bкорпус\s+(для|на|от)\b", r"\bзадн\w+\s+крышк",
-    r"\bмуляж", r"\bмакет\b", r"\bзапчаст", r"\bна\s+запчаст", r"\bдонор\b", r"\bплат[аы]\s+(для|от)\b",
-    r"\bдержател", r"\bподставк", r"\bремеш(ок|ки)", r"\bнаклейк", r"\bскин\b", r"\bаккаунт\b", r"\bкамер[аы]\s+(для|на)\b",
-    r"\bдинамик\s+(для|на)\b", r"\bкнопк[аи]\s+(для|на)\b", r"\bсим[\s-]?лот|\bлоток\s+сим", r"\bгидрогел",
-)
-ACCESSORY_WORDS = ("чехол", "стекло", "пленка", "плёнка", "кейс", "коробка", "зарядка", "кабель", "адаптер", "дисплей",
-                   "экран", "аккумулятор", "шлейф", "корпус", "запчасти", "ремешок", "подставка", "держатель")
-
-_PLACEHOLDER_PRICES = {1, 10, 11, 12, 99, 100, 111, 123, 321, 999, 1111, 1234, 11111, 12345, 99999, 111111, 123456,
-                       999999, 1111111, 1234567, 9999999, 99999999, 999999999}
-
-# --------------------------------------------------------------- запрос → токены
-
-_STOP_TOKENS = {"для", "и", "или", "в", "на", "с", "со", "по", "бу", "б", "у", "новый", "новая", "новое", "новые",
-                "купить", "продам", "продаю", "цена", "дешево", "дёшево", "недорого", "срочно", "the", "a", "of"}
-ALIASES: dict[str, tuple[str, ...]] = {
-    "iphone": ("айфон",), "айфон": ("iphone",), "ipad": ("айпад",), "айпад": ("ipad",),
-    "macbook": ("макбук", "mac book"), "макбук": ("macbook",), "airpods": ("аирподс", "эйрподс", "air pods"),
-    "аирподс": ("airpods",), "эйрподс": ("airpods",), "samsung": ("самсунг",), "самсунг": ("samsung",),
-    "xiaomi": ("сяоми", "ксиоми", "mi"), "сяоми": ("xiaomi",), "ксиоми": ("xiaomi",), "redmi": ("редми",),
-    "редми": ("redmi",), "galaxy": ("галакси",), "галакси": ("galaxy",), "honor": ("хонор",), "хонор": ("honor",),
-    "huawei": ("хуавей", "хуавэй"), "хуавей": ("huawei",), "pro": ("про",), "про": ("pro",), "max": ("макс",),
-    "макс": ("max",), "plus": ("плюс", "+"), "плюс": ("plus", "+"), "mini": ("мини",), "мини": ("mini",),
-    "playstation": ("ps", "плейстейшен", "пс"), "плейстейшен": ("playstation", "ps"), "ps": ("playstation", "пс"),
-    "пс": ("ps", "playstation"), "xbox": ("иксбокс",), "иксбокс": ("xbox",), "nintendo": ("нинтендо",),
-    "нинтендо": ("nintendo",), "switch": ("свитч",), "свитч": ("switch",), "dyson": ("дайсон",), "дайсон": ("dyson",),
-    "apple": ("эпл", "эппл"), "sony": ("сони",), "сони": ("sony",), "watch": ("вотч", "часы"), "часы": ("watch",),
-    "ноутбук": ("laptop", "notebook"), "телефон": ("смартфон", "phone"), "смартфон": ("телефон",),
-    "велосипед": ("велик", "bike"), "диван": ("софа",), "lego": ("лего",), "лего": ("lego",),
-}
+# Очевидные заглушки — всегда; «круглые» маленькие цены — только если рядом такие же стоят в разы дороже
+_FAKE_PRICES = {1, 2, 3, 10, 11, 12, 111, 123, 321, 1111, 1234, 11111, 12345, 54321, 111111, 123456, 654321, 1111111, 1234567,
+                9999999, 11111111, 12345678, 99999999, 111111111, 123456789, 999999999}
+_ROUND_PRICES = {50, 90, 99, 100, 500, 777, 999, 1000, 5000, 7777, 9999, 10000, 77777, 99999, 100000, 777777, 999999, 1000000}
 
 
-def _norm(text: str) -> str:
-    """Нижний регистр, ё→е, «ps5» → «ps 5», «iphone13» → «iphone 13»."""
-    text = (text or "").lower().replace("ё", "е")
-    return re.sub(r"(?<=[a-zа-я])(?=\d)|(?<=\d)(?=[a-zа-я])", " ", text)
-
-
-def query_tokens(query: str) -> list[str]:
-    words = re.findall(r"[a-zа-я0-9+]+", _norm(query))
-    return [w for w in words if w not in _STOP_TOKENS and (len(w) >= 2 or w.isdigit())]
-
-
-def _fuzzy_in(word: str, text_words: list[str]) -> bool:
-    """Допускаем опечатку в запросе: «кросовки» ≈ «кроссовки»."""
-    if len(word) < 5:
-        return False
-    return any(abs(len(w) - len(word)) <= 2 and SequenceMatcher(None, word, w).ratio() >= 0.82 for w in text_words)
-
-
-def _token_in(token: str, text: str, text_words: list[str] | None = None) -> bool:
-    if token.isdigit():
-        return re.search(rf"(?<!\d){token}(?!\d)", text) is not None
-    for v in (token, *ALIASES.get(token, ())):
-        if v.isdigit():
-            if re.search(rf"(?<!\d){v}(?!\d)", text):
-                return True
-            continue
-        stem = v if len(v) <= 4 else v[:max(4, len(v) - 2)]   # «диван» ~ «дивана», «угловой» ~ «угловая»
-        if stem in text:
-            return True
-    words = text_words if text_words is not None else re.findall(r"[a-zа-я0-9]+", text)
-    return _fuzzy_in(token, words)
-
-
-def relevance_miss(title: str, tokens: list[str]) -> list[str]:
-    """Каких слов запроса нет в названии."""
-    text = _norm(title)
-    words = re.findall(r"[a-zа-я0-9]+", text)
-    return [t for t in tokens if not _token_in(t, text, words)]
-
-
-def _first_hit(tokens: list[str], text: str) -> int:
-    """Позиция первого слова запроса в тексте (или -1)."""
-    best = -1
-    for t in tokens:
-        for v in (t, *ALIASES.get(t, ())):
-            stem = v if len(v) <= 4 or v.isdigit() else v[:max(4, len(v) - 2)]
-            pos = text.find(stem)
-            if pos >= 0 and (best < 0 or pos < best):
-                best = pos
-    return best
-
-
-BROKEN_RE = _rx(r"на\s+запчаст", r"\bдонор\b", r"не\s+включается", r"не\s+работает", r"\bзалит\w*\b", r"\bутоплен")
+def fake_price(price: int | None, median: int | None = None) -> bool:
+    if price is None or price in _FAKE_PRICES:
+        return True
+    if median and price in _ROUND_PRICES:
+        return price * 5 < median or price > median * 8
+    return price < 50 and not (median and median < 500)
 
 
 def is_accessory(title: str, query: str) -> bool:
     """«Чехол для iPhone 13» — аксессуар; «iPhone 13 + чехол в подарок» — сам товар."""
-    q = _norm(query)
-    if any(w in q for w in ACCESSORY_WORDS) or ACCESSORY_RE.search(q):
+    q = norm(query)
+    if ACCESSORY_RE.search(q) or BROKEN_RE.search(q):
         return False                       # человек сам ищет чехол/запчасть
-    t = _norm(title)
-    if BROKEN_RE.search(t) and not BROKEN_RE.search(q):
+    t = norm(title)
+    if affirmed(BROKEN_RE, t):
         return True
     m = ACCESSORY_RE.search(t)
     if not m:
         return False
-    first = _first_hit(query_tokens(query), t)
+    first = first_hit(query_tokens(query), t)
     return first < 0 or m.start() < first
+
+
+def relevance_miss(title: str, tokens: list[str]) -> list[str]:
+    """Каких слов запроса нет в названии."""
+    return missing_tokens(title, tokens)
+
+
+def off_topic(title: str, query: str) -> bool:
+    tokens = query_tokens(query)
+    miss = relevance_miss(title, tokens)
+    # допускаем одно пропущенное «уточняющее» слово в длинном запросе, но не цифры (модель/объём) и не версию (Pro/Max)
+    if not miss:
+        return False
+    return len(miss) > (1 if len(tokens) >= 4 else 0) or any(m.isdigit() for m in miss) or bool(variants_in(" ".join(miss)))
+
+
+def other_variant(title: str, query: str) -> bool:
+    """Искали «iphone 13», а это «iPhone 13 Pro»."""
+    if not re.search(r"\d", query):
+        return False
+    t = re.sub(r"(?<=\d)\+(?=[\s,.)]|$)", " plus ", norm(title)).replace(" + ", " ")
+    return bool(variants_in(t) - variants_in(query))
+
+
+def evidence(text: str, strong: list[re.Pattern], weak: list[re.Pattern], private: bool) -> bool:
+    """Достаточно ли улик, что это магазин/салон. Если площадка пишет «Частное лицо» — планка выше."""
+    score = 2 * count_affirmed(strong, text, past=True)
+    if score < 4:
+        score += count_affirmed(weak, text, past=True)
+    return score >= (3 if private else 2)
 
 
 # --------------------------------------------------------------- проверка
@@ -261,9 +265,10 @@ class JunkContext:
     site: str = "avito"
     query: str = ""                       # текст запроса (Авито) или модель (Дром)
     is_auto: bool = False                 # отслеживание автомобилей на Авито
-    median: int | None = None             # медиана цен этого поиска
+    median: int | None = None             # рыночная цена ТАКИХ ЖЕ объявлений (см. market.py)
     seen_fp: set[str] = field(default_factory=set)       # отпечатки недавно виденных объявлений
     elsewhere: set[str] = field(default_factory=set)     # ID, уже присланные в других отслеживаниях пользователя
+    rent_ok: bool = False                 # отслеживание аренды («Квартиры → Снять»)
 
 
 def fingerprint(l: Listing) -> str:
@@ -274,53 +279,75 @@ def fingerprint(l: Listing) -> str:
     return f"{l.site}|{title[:80]}|{l.price or 0}|{specs}|{addr}"[:250]
 
 
-def junk_reason(l: Listing, rules: set[str], ctx: JunkContext) -> str:
-    """Причина отсева (по-русски) или пустая строка, если объявление нормальное."""
+COMPANY_LABELS = ("компания", "магазин", "дилер", "автосалон", "агентство", "официальный дилер")
+PRIVATE_LABELS = ("частное лицо", "собственник", "частник")
+
+
+def junk_rule(l: Listing, rules: set[str], ctx: JunkContext) -> str:
+    """Ключ сработавшего правила или пустая строка, если объявление нормальное."""
     if not rules:
         return ""
     title = l.title or ""
-    blob = f"{title}\n{l.specs}\n{l.description}\n{l.seller}\n{l.seller_type}"
+    body = f"{l.specs}\n{l.description}"
+    blob = f"{title}\n{body}\n{l.seller}"
     q = (ctx.query or "").lower()
+    car = ctx.site == "drom" or ctx.is_auto
 
     if "dupe" in rules and l.item_id in ctx.elsewhere:
-        return "уже присылал в другом поиске"
+        return "dupe"
     if "repost" in rules and fingerprint(l) in ctx.seen_fp:
-        return "перевыложено"
-    if "noprice" in rules and (l.price is None or l.price in _PLACEHOLDER_PRICES or l.price < 50):
-        return "без цены / цена-заглушка"
+        return "repost"
     if "wanted" in rules and WANTED_RE.search(title) and not WANTED_RE.search(q):
-        return "«куплю» / выкуп / услуги"
-    if "scam" in rules and (SCAM_RE.search(blob) or (ctx.site != "drom" and MESSENGER_RE.search(blob))):
-        return "признаки мошенничества"
-    if "rent" in rules and RENT_RE.search(title) and not RENT_RE.search(q):
-        return "аренда, а не продажа"
-    if "swap" in rules and SWAP_RE.search(f"{title}\n{l.description}"):
-        return "только обмен"
-    if "accessory" in rules and q and is_accessory(title, q):
-        return "аксессуар/запчасть, а не сам товар"
-    if "relevance" in rules and q:
-        tokens = query_tokens(q)
-        miss = relevance_miss(f"{title} {l.specs}", tokens)
-        # допускаем одно пропущенное «уточняющее» слово в длинном запросе, но не цифры (модель/объём)
-        if miss and (len(miss) > (1 if len(tokens) >= 4 else 0) or any(m.isdigit() for m in miss)):
-            return "не по запросу"
-    is_company = l.seller_type.lower() in {"компания", "магазин", "дилер", "автосалон"}
-    car = ctx.site == "drom" or ctx.is_auto
-    if "shops" in rules and not car and (is_company or SHOP_RE.search(blob)):
-        return "магазин / перекуп"
-    if "dealers" in rules and car and (is_company or DEALER_RE.search(blob)):
-        return "автосалон / кредит"
+        return "wanted"
+    if "scam" in rules and (affirmed(SCAM_RE, blob) or (ctx.site != "drom" and affirmed(MESSENGER_RE, blob))):
+        return "scam"
+    if "rent" in rules and not ctx.rent_ok and RENT_RE.search(title) and not RENT_RE.search(q):
+        return "rent"
+    if "swap" in rules and affirmed(SWAP_RE, f"{title}\n{l.description}") and not SWAP_RE.search(q):
+        return "swap"
+    if "accessory" in rules:
+        if q and is_accessory(title, q):
+            return "accessory"
+        if car and re.match(_CAR_PARTS_RE, norm(title)) and not _CAR_PARTS_RE.search(norm(q)):
+            return "accessory"
+    if "noprice" in rules and fake_price(l.price, ctx.median):
+        return "noprice"
+    if "copy" in rules and not COPY_RE.search(q) and affirmed(COPY_RE, blob):
+        return "copy"
+    if not car:
+        if "locked" in rules and not LOCKED_RE.search(q) and affirmed(LOCKED_RE, blob):
+            return "locked"
+        if "broken" in rules and not BROKEN_RE.search(q) and affirmed(BROKEN_RE, blob):
+            return "broken"
+    if "relevance" in rules and q and off_topic(f"{title} {l.specs}", q):
+        return "relevance"
+    if "variant" in rules and q and other_variant(title, q):
+        return "variant"
+    label = l.seller_type.lower().strip()
+    is_company = label.startswith(COMPANY_LABELS)
+    private = label.startswith(PRIVATE_LABELS)
+    if "shops" in rules and not car and (is_company or evidence(blob, SHOP_STRONG, SHOP_WEAK, private)):
+        return "shops"
+    if "dealers" in rules and car and (is_company or evidence(blob, DEALER_STRONG, DEALER_WEAK, private)):
+        return "dealers"
     if car:
-        if "docs" in rules and DOCS_RE.search(blob):
-            return "проблемы с документами"
-        if "damaged" in rules and is_damaged(blob):
-            return "битый / не на ходу"
-        if "auction" in rules and AUCTION_RE.search(blob):
-            return "под заказ / аукцион"
-        if "rhd" in rules and RHD_RE.search(blob):
-            return "правый руль"
+        full = f"{blob}\n" + "\n".join(f"{k}: {v}" for k, v in l.params.items())
+        if "docs" in rules and affirmed(DOCS_RE, full):
+            return "docs"
+        if "damaged" in rules and is_damaged(full):
+            return "damaged"
+        if "auction" in rules and affirmed(AUCTION_RE, f"{title}\n{body}", past=True):
+            return "auction"
+        if "rhd" in rules and affirmed(RHD_RE, full):
+            return "rhd"
     if "cheap" in rules and ctx.median and l.price and l.price * 2.5 < ctx.median:
-        return "подозрительно дёшево"
+        return "cheap"
     if "nophoto" in rules and not l.image_url:
-        return "без фото"
+        return "nophoto"
     return ""
+
+
+def junk_reason(l: Listing, rules: set[str], ctx: JunkContext) -> str:
+    """Причина отсева (по-русски) или пустая строка, если объявление нормальное."""
+    key = junk_rule(l, rules, ctx)
+    return RULES[key].reason if key else ""

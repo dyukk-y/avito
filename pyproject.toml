@@ -6,6 +6,12 @@ target-version = "py311"
 select = ["E", "F", "W", "B", "I"]
 ignore = ["E741"]
 
+[tool.ruff.lint.per-file-ignores]
+# Словари регулярных выражений и размеченные примеры: перенос строк только мешает читать
+"avitobot/analysis/junk.py" = ["E501"]
+"avitobot/analysis/cars.py" = ["E501"]
+"tests/corpus.py" = ["E501"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

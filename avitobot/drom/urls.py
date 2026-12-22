@@ -32,7 +32,17 @@ REGIONS: list[tuple[str, int]] = [
     ("Липецк", 48), ("Калининград", 39), ("Ставрополь", 26), ("Белгород", 31), ("Улан-Удэ", 3),
     ("Якутск", 14), ("Чита", 75), ("Благовещенск", 28), ("Южно-Сахалинск", 65),
 ]
-REGION_BY_CODE = {code: name for name, code in REGIONS}
+# Остальные города: на кнопках не показываем, но текстом понимаем (код региона Дрома = код субъекта РФ)
+MORE_REGIONS: dict[str, int] = {
+    "Тверь": 69, "Брянск": 32, "Курск": 46, "Смоленск": 67, "Калуга": 40, "Орёл": 57, "Владимир": 33, "Иваново": 37,
+    "Кострома": 44, "Вологда": 35, "Череповец": 35, "Архангельск": 29, "Мурманск": 51, "Петрозаводск": 10, "Псков": 60,
+    "Великий Новгород": 53, "Чебоксары": 21, "Саранск": 13, "Йошкар-Ола": 12, "Киров": 43, "Ульяновск": 73,
+    "Астрахань": 30, "Тамбов": 68, "Сыктывкар": 11, "Сургут": 86, "Нижневартовск": 86, "Курган": 45,
+    "Магнитогорск": 74, "Нижний Тагил": 66, "Набережные Челны": 16, "Стерлитамак": 2, "Новокузнецк": 42,
+    "Абакан": 19, "Братск": 38, "Ангарск": 38, "Новороссийск": 23, "Сочи": 23, "Таганрог": 61, "Волжский": 34,
+    "Тольятти": 63, "Махачкала": 5, "Симферополь": 82, "Севастополь": 92,
+}
+REGION_BY_CODE = {**{code: name for name, code in reversed(MORE_REGIONS.items())}, **{code: name for name, code in REGIONS}}
 
 _TRANSLIT = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
                      ["a", "b", "v", "g", "d", "e", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s",
@@ -47,20 +57,28 @@ def slugify(text: str) -> str:
     return t.strip("_-")
 
 
+# Русские и разговорные названия марок
+BRAND_ALIASES: dict[str, str] = {
+    "ваз": "lada", "лада": "lada", "тойота": "toyota", "киа": "kia", "кия": "kia", "хендай": "hyundai",
+    "хундай": "hyundai", "хёндэ": "hyundai", "фольксваген": "volkswagen", "шкода": "skoda", "рено": "renault",
+    "ниссан": "nissan", "митсубиси": "mitsubishi", "мицубиси": "mitsubishi", "мазда": "mazda", "хонда": "honda",
+    "форд": "ford", "шевроле": "chevrolet", "бмв": "bmw", "мерседес": "mercedes-benz", "mercedes": "mercedes-benz",
+    "ауди": "audi", "лексус": "lexus", "субару": "subaru", "хавал": "haval", "хавейл": "haval", "чери": "chery",
+    "джили": "geely", "чанган": "changan", "вольво": "volvo", "ленд ровер": "land_rover", "порше": "porsche",
+    "опель": "opel", "пежо": "peugeot", "сузуки": "suzuki", "уаз": "uaz", "газ": "gaz", "land rover": "land_rover",
+    "range rover": "land_rover", "lada": "lada", "жигули": "lada", "фольц": "volkswagen", "мерс": "mercedes-benz",
+    "мерин": "mercedes-benz", "бэха": "bmw", "тойоту": "toyota", "тойоты": "toyota", "шкоду": "skoda", "ладу": "lada",
+    "мазду": "mazda", "хонду": "honda", "хёндай": "hyundai", "хендэ": "hyundai", "хендэй": "hyundai",
+    "хундэй": "hyundai", "эксид": "exeed", "омода": "omoda", "черри": "chery", "джилли": "geely",
+    "лэнд ровер": "land_rover", "рендж ровер": "land_rover", "vw": "volkswagen",
+}
+
+
 def find_brand(text: str) -> str:
     """Слаг марки по тому, что ввёл пользователь («тойота», «Toyota», «ВАЗ»)."""
-    t = text.strip().lower()
-    aliases = {"ваз": "lada", "лада": "lada", "тойота": "toyota", "киа": "kia", "кия": "kia", "хендай": "hyundai",
-               "хундай": "hyundai", "хёндэ": "hyundai", "фольксваген": "volkswagen", "шкода": "skoda",
-               "рено": "renault", "ниссан": "nissan", "митсубиси": "mitsubishi", "мицубиси": "mitsubishi",
-               "мазда": "mazda", "хонда": "honda", "форд": "ford", "шевроле": "chevrolet", "бмв": "bmw",
-               "мерседес": "mercedes-benz", "mercedes": "mercedes-benz", "ауди": "audi", "лексус": "lexus",
-               "субару": "subaru", "хавал": "haval", "хавейл": "haval", "чери": "chery", "джили": "geely",
-               "чанган": "changan", "вольво": "volvo", "ленд ровер": "land_rover", "порше": "porsche",
-               "опель": "opel", "пежо": "peugeot", "сузуки": "suzuki", "уаз": "uaz", "газ": "gaz",
-               "land rover": "land_rover", "range rover": "land_rover", "lada": "lada"}
-    if t in aliases:
-        return aliases[t]
+    t = " ".join(text.lower().split())
+    if t in BRAND_ALIASES:
+        return BRAND_ALIASES[t]
     for name, slug in BRANDS:
         if t == name.lower() or t == slug:
             return slug
@@ -161,4 +179,4 @@ def suggest_name(url: str) -> str:
         parts.append(REGION_BY_CODE.get(int(region[6:]), region))
     elif (p.hostname or "").split(".")[0] not in {"auto", "www", "drom"}:
         parts.append((p.hostname or "").split(".")[0].capitalize())
-    return ("🚗 " + " · ".join(parts))[:60]
+    return " · ".join(parts)[:60]

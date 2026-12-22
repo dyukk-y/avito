@@ -10,6 +10,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from ... import geo
 from ... import prefs as P
 from ...analysis import junk as J
 from ...avito import urls as av
@@ -18,7 +19,7 @@ from ...db import repo
 from ...db.models import Search, User
 from ...drom import urls as dr
 from ...monitor.filters import parse_words
-from ..callbacks import JunkCB, SearchCB, SetCB, SiteCB
+from ..callbacks import FB, JunkCB, SearchCB, SetCB, SiteCB
 from ..cards import money
 from ..keyboards import MENU_BUTTONS, cancel_menu, fmt_interval, main_menu
 
@@ -74,6 +75,8 @@ async def profile_view(user: User, site: str, settings: Settings) -> tuple[str, 
              f"📍 {'Регион' if site == 'drom' else 'Город'} для новых отслеживаний: <b>{escape(city_label(site, p['city']))}</b>",
              f"⏱ Интервал для новых: <b>{fmt_interval(int(p['interval']))}</b>",
              f"🕒 Свежесть: присылать объявления не старше <b>{_age_label(int(p['max_age']))}</b>",
+             "🔬 Полная проверка: <b>" + ("открываю объявление и читаю весь текст перед отправкой" if p["deep"] else
+                                            "выключена — сужу по карточке из выдачи") + "</b>",
              "📉 Снижение цены: " + (f"сообщать от <b>{p['drop']}%</b>" if p["drop"] else "<b>не сообщать</b>"),
              f"🔔 Звук уведомлений: <b>{'выключен' if p['silent'] else 'включён'}</b>",
              f"🚫 Общие стоп-слова: {escape(p['stop'][:200]) if p['stop'] else 'нет'}",
@@ -87,7 +90,8 @@ async def profile_view(user: User, site: str, settings: Settings) -> tuple[str, 
            _s(f"🕒 Свежесть: {_age_label(int(p['max_age']))}", site, "age"))
     kb.row(_s("📉 Снижение: " + (f"от {p['drop']}%" if p["drop"] else "выкл"), site, "drop"),
            _s("🔕 Без звука" if p["silent"] else "🔔 Со звуком", site, "silent"))
-    kb.row(_s("🚫 Общие стоп-слова ›", site, "stop"))
+    kb.row(_s("🔬 Полная проверка: " + ("вкл" if p["deep"] else "выкл"), site, "deep"),
+           _s("🚫 Стоп-слова ›", site, "stop"))
     if searches:
         kb.row(_s("⏸ Пауза всех", site, "pause"), _s("▶️ Запустить все", site, "run"))
     kb.row(_s(f"↔️ {SITE_TITLE['drom' if site == 'avito' else 'avito']}", "drom" if site == "avito" else "avito", "show"),
@@ -162,13 +166,19 @@ async def cb_site(cb: CallbackQuery, callback_data: SiteCB, user: User, settings
         user = await _save(user, site, "drop", _cycle(P.DROPS, int(p["drop"])))
     elif a == "silent":
         user = await _save(user, site, "silent", not p["silent"])
+    elif a == "deep":
+        user = await _save(user, site, "deep", not p["deep"])
+        note = ("🔬 Перед отправкой открою объявление и проверю полный текст" if not p["deep"]
+                else "Быстрее, но часть шлака видна только внутри объявления")
     elif a == "stop":
         await state.set_state(ProfileForm.stop)
         await state.update_data(site=site)
         await cb.answer()
+        now = f"\n\nСейчас: <code>{escape(p['stop'][:500])}</code>" if p["stop"] else ""
         await cb.message.answer(f"🚫 Стоп-слова для <b>всех</b> отслеживаний на {'Дроме' if site == 'drom' else 'Авито'}"
                                 " — через запятую.\nНапример: <code>витрина, реплика, восстановленный</code>\n"
-                                "Сбросить — <code>-</code>", reply_markup=cancel_menu())
+                                "Отрицания понимаю: «не реплика» — придёт.\n"
+                                f"Сбросить — <code>-</code>{now}", reply_markup=cancel_menu())
         return
     elif a in {"pause", "run"}:
         n = await repo.set_site_active(user.id, site, a == "run")
@@ -183,13 +193,14 @@ async def set_city_text(message: Message, state: FSMContext, user: User, setting
     site = (await state.get_data()).get("site", "avito")
     text = message.text.strip()
     if site == "drom":
-        code = next((c for name, c in dr.REGIONS if name.lower().startswith(text.lower()[:5])), None)
-        if code is None:
-            await message.answer("Не нашёл такой регион в списке Дрома. Выберите кнопкой или напишите крупный город рядом.")
+        city = geo.find_city(text)
+        if city is None or city.region is None:
+            await message.answer("Не нашёл такой регион в списке Дрома. Выберите кнопкой или напишите областной центр.")
             return
-        value = code
+        value = city.region
     else:
-        value = av.city_slug(text)
+        city = geo.find_city(text)
+        value = city.slug if city else av.city_slug(text)
     await state.clear()
     user = await _save(user, site, "city", value)
     await message.answer(f"📍 Сохранено: {escape(city_label(site, value))}", reply_markup=main_menu())
@@ -226,7 +237,8 @@ def junk_view(site: str, rules: set[str], scope: str, title: str, inherited: boo
         lines.append("\n📊 <b>Отсеяно за 7 дней</b>: " + ", ".join(f"{escape(k.removeprefix('🧹 '))} — {n}"
                                                                  for k, n in list(counts.items())[:8]))
     lines.append("\n<i>Базовый — только явный мусор. Строгий — ещё магазины/салоны, «не по запросу», подозрительно "
-                 "дешёвые, битые и «под заказ». Всё отсеянное можно посмотреть — ничего не пропадает молча.</i>")
+                 "дешёвые, неисправные и битые. Отрицания понимаю: «не битая», «без предоплаты» — не шлак. "
+                 "Всё отсеянное можно посмотреть и вернуть — ничего не пропадает молча.</i>")
     kb = InlineKeyboardBuilder()
     kb.row(*[_j(("✅ " if level == lv else "") + J.LEVEL_TITLES[lv].capitalize(), scope, "lvl", lv) for lv in J.LEVELS])
     buttons = [_j(("✅ " if r.key in rules else "▫️ ") + r.label, scope, "t", r.key) for r in available]
@@ -244,7 +256,7 @@ def junk_view(site: str, rules: set[str], scope: str, title: str, inherited: boo
 
 
 async def search_junk_view(s: Search, user: User, settings: Settings) -> tuple[str, InlineKeyboardMarkup]:
-    own = P.parse_rules(s.junk)
+    own = P.own_rules(s)
     rules = own if own is not None else set(P.site_prefs(user, s.site or "avito", settings)["junk"])
     return junk_view(s.site or "avito", rules, f"s{s.id}", s.name, inherited=own is None,
                      auto=P.search_is_auto(s), counts=await repo.skipped_counts(s.id))
@@ -262,7 +274,7 @@ async def cb_junk(cb: CallbackQuery, callback_data: JunkCB, user: User, settings
         elif a == "t" and k in J.RULES:
             rules ^= {k}
         if a in {"lvl", "t"}:
-            user = await _save(user, sc, "junk", sorted(rules))
+            user = await _save(user, sc, "junk", P.pack_rules(sc, rules))
         text, kb = junk_view(sc, rules, sc, f"{SITE_TITLE[sc]} — все отслеживания")
         await _edit(cb, text, kb)
         await cb.answer(note)
@@ -276,13 +288,16 @@ async def cb_junk(cb: CallbackQuery, callback_data: JunkCB, user: User, settings
         await cb.answer("Отслеживание не найдено", show_alert=True)
         return
     site = s.site or "avito"
-    own = P.parse_rules(s.junk)
+    own = P.own_rules(s)
     current = own if own is not None else set(P.site_prefs(user, site, settings)["junk"])
     if a == "lvl" and k in J.LEVELS:
-        await repo.update_search(s.id, junk=P.dump_rules(J.preset(site, k)))
+        await repo.update_search(s.id, junk=P.dump_rules(J.preset(site, k), site))
         note = f"Для этого отслеживания: {J.LEVEL_TITLES[k]}"
     elif a == "t" and k in J.RULES:
-        await repo.update_search(s.id, junk=P.dump_rules(current ^ {k}))
+        await repo.update_search(s.id, junk=P.dump_rules(current ^ {k}, site))
+    elif a == "off" and k in J.RULES:          # кнопка под возвращённым объявлением
+        await repo.update_search(s.id, junk=P.dump_rules(current - {k}, site))
+        note = f"Правило «{J.RULES[k].label}» выключено для этого отслеживания"[:190]
     elif a == "inherit":
         await repo.update_search(s.id, junk="")
         note = "Теперь как в профиле площадки"
@@ -293,20 +308,45 @@ async def cb_junk(cb: CallbackQuery, callback_data: JunkCB, user: User, settings
     await cb.answer(note)
 
 
+SKIPPED_PAGE = 10
+
+
 @router.callback_query(SearchCB.filter(F.action == "skipped"))
 async def cb_skipped(cb: CallbackQuery, callback_data: SearchCB, user: User) -> None:
+    """🗑 Отсеянное — по страницам, с причиной и кнопкой «вернуть». v — с какого объявления показывать."""
     s = await repo.get_search(callback_data.id, user.id)
     if not s:
         await cb.answer("Отслеживание не найдено", show_alert=True)
         return
     await cb.answer()
-    items = await repo.skipped_items(s.id, limit=20)
+    total = await repo.skipped_total(s.id)
+    offset = max(0, callback_data.v)
+    items = await repo.skipped_items(s.id, limit=SKIPPED_PAGE, offset=offset)
     if not items:
         await cb.message.answer(f"🗑 В «{escape(s.name)}» пока ничего не отсеяно.")
         return
-    lines = [f"🗑 <b>Что отсеяно</b> · {escape(s.name)}\n<i>Последние 20 — с причиной. Если фильтр ошибается, "
-             "выключите правило в «🧹 Фильтр шлака».</i>\n"]
-    for it in items:
-        lines.append(f"• <a href=\"{escape(it.url)}\">{escape(it.title[:50])}</a> — {money(it.price)}\n"
+    lines = [f"🗑 <b>Что отсеяно</b> · {escape(s.name)}\n<i>{offset + 1}–{offset + len(items)} из {total}. "
+             "Фильтр ошибся? Нажмите ↩️ с номером — верну объявление и предложу выключить правило.</i>\n"]
+    kb = InlineKeyboardBuilder()
+    row = []
+    for n, it in enumerate(items, offset + 1):
+        lines.append(f"{n}. <a href=\"{escape(it.url)}\">{escape(it.title[:50])}</a> — {money(it.price)}\n"
                      f"   <i>{escape(it.skip_reason)}</i>")
-    await cb.message.answer("\n".join(lines)[:4000], link_preview_options=NO_PREVIEW)
+        row.append(InlineKeyboardButton(text=f"↩️ {n}", callback_data=FB(a="restore", pk=it.id).pack()))
+    for i in range(0, len(row), 5):
+        kb.row(*row[i:i + 5])
+    nav = []
+    if offset:
+        nav.append(InlineKeyboardButton(text="⬅️ Новее", callback_data=SearchCB(
+            action="skipped", id=s.id, v=max(0, offset - SKIPPED_PAGE)).pack()))
+    if offset + len(items) < total:
+        nav.append(InlineKeyboardButton(text="Раньше ➡️", callback_data=SearchCB(
+            action="skipped", id=s.id, v=offset + SKIPPED_PAGE).pack()))
+    if nav:
+        kb.row(*nav)
+    kb.row(InlineKeyboardButton(text="🎛 Фильтры", callback_data=SearchCB(action="filters", id=s.id).pack()))
+    text = "\n".join(lines)[:4000]
+    if (cb.message.text or "").startswith("🗑 Что отсеяно"):       # листаем в том же сообщении
+        await _edit(cb, text, kb.as_markup())
+    else:
+        await cb.message.answer(text, reply_markup=kb.as_markup(), link_preview_options=NO_PREVIEW)

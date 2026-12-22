@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import re
 from datetime import datetime
 from typing import Any
 
@@ -101,6 +102,8 @@ class FakeFetcher:
         if self.error:
             raise self.error
         if url not in self.pages:
+            if re.search(r"_\d+$|/\d+\.html$", url):      # страницы объявлений тесты задают явно; остальные «не открылись»
+                raise ConnectionError("нет сети")
             raise LookupError("Страница не найдена (404)")
         return self.pages[url]
 

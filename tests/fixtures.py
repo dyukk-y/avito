@@ -3,9 +3,10 @@ from __future__ import annotations
 
 
 def card(item_id: str, title: str, price: int | None, desc: str = "", date: str = "5 минут назад",
-         slug: str = "iphone", address: str = "Москва, м. Сокол") -> str:
+         slug: str = "iphone", address: str = "Москва, м. Сокол", seller_id: str = "") -> str:
     price_meta = f'<meta itemprop="price" content="{price}"/>' if price is not None else ""
     price_text = f"{price:,} ₽".replace(",", " ") if price is not None else "Цена не указана"
+    seller = f'<div class="iva-item-aside"><a href="/user/{seller_id}/profile?src=search">Продавец</a></div>' if seller_id else ""
     return f"""
 <div data-marker="item" data-item-id="{item_id}" class="iva-item-root-abc" itemscope>
   <div class="iva-item-content">
@@ -21,7 +22,7 @@ def card(item_id: str, title: str, price: int | None, desc: str = "", date: str 
           <meta itemprop="priceCurrency" content="RUB"/>{price_meta}<span>{price_text}</span></p></div>
       <div class="geo-root-zPwRk"><p><span>{address}</span></p></div>
       <div class="iva-item-descriptionStep-x3"><p>{desc}</p></div>
-      <p data-marker="item-date">{date}</p>
+      <p data-marker="item-date">{date}</p>{seller}
     </div>
   </div>
 </div>"""

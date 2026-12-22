@@ -113,9 +113,11 @@ async def test_errors_backoff_and_404(db, bot, fake_session, fetcher, cfg):
     await _check(monitor, sid)
     assert (await repo.get_search(sid)).error_streak == 0
 
+    # 404 у работавшего отслеживания бывает случайным: останавливаем только с третьего раза подряд
     fetcher.pages.clear()
-    res = await _check(monitor, sid)
-    assert not res.ok and not (await repo.get_search(sid)).is_active
+    for active in (True, True, False):
+        res = await _check(monitor, sid)
+        assert not res.ok and (await repo.get_search(sid)).is_active is active
 
 
 async def test_user_blocked_bot_pauses_searches(db, bot, fake_session, fetcher, cfg, monkeypatch):

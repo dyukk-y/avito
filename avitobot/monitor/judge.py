@@ -1,0 +1,153 @@
+"""Решение по объявлению: присылать или нет, и насколько оно хорошее. Здесь сходятся все фильтры."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+
+from ..analysis.cars import passes_car_filters
+from ..analysis.junk import RULES, JunkContext, junk_rule
+from ..analysis.market import Market, Sample, market_for
+from ..analysis.score import Score, score_listing
+from ..analysis.text import Analysis, analyze
+from ..avito.parser import Listing, parse_age
+from ..config import Settings
+from ..db import repo
+from ..db.models import Search, User
+from ..prefs import search_is_auto, search_query, search_rules, search_spec, site_prefs
+from .filters import parse_words, passes
+
+JUNK_MARK = "🧹"
+NO_WORDS = "нет нужных слов"
+PRICE_REASONS = ("цена выше", "не дешевле рынка", "оценка ниже")      # отсев, который снимается снижением цены
+_RENT_PATH = ("sdam", "snyat", "posutochno", "arenda", "na_dlitelnyy_srok")
+
+
+@dataclass
+class Verdict:
+    reason: str = ""                 # пусто — присылать
+    rule: str = ""                   # ключ правила фильтра шлака, если сработало оно
+    score: Score | None = None
+    market: Market | None = None
+    analysis: Analysis | None = None
+
+    @property
+    def ok(self) -> bool:
+        return not self.reason
+
+
+@dataclass
+class Judge:
+    """Все фильтры одного отслеживания, собранные один раз на проверку."""
+    search: Search
+    user: User
+    prefs: dict
+    rules: set[str]
+    include: list[str]
+    exclude: list[str]
+    car: dict
+    is_auto: bool
+    now: datetime                                  # местное время — для возраста объявлений
+    hidden: set[str] = field(default_factory=set)
+    sellers: set[str] = field(default_factory=set)
+    samples: list[Sample] = field(default_factory=list)
+    ctx: JunkContext = field(default_factory=JunkContext)
+
+    @classmethod
+    async def build(cls, search: Search, user: User, settings: Settings, ids: list[str] | None = None) -> Judge:
+        site = search.site or "avito"
+        prefs = site_prefs(user, site, settings)
+        exclude = parse_words(search.exclude_words)
+        exclude += [w for w in parse_words(prefs["stop"]) if w not in exclude]
+        is_auto = search_is_auto(search)
+        ids = ids or []
+        return cls(
+            search=search, user=user, prefs=prefs, rules=search_rules(search, user, settings),
+            include=parse_words(search.include_words), exclude=exclude, car=_json(search.car_filters), is_auto=is_auto,
+            now=datetime.now(settings.tz).replace(tzinfo=None),
+            hidden=await repo.hidden_ids(user.id, ids), sellers={b.seller_id for b in await repo.blocked_sellers(user.id)},
+            samples=await repo.market_samples(search.id),
+            ctx=JunkContext(site=site, query=search_query(search), is_auto=is_auto,
+                            rent_ok=any(x in (search.url or "").lower() for x in _RENT_PATH)))
+
+    @property
+    def defer_words(self) -> bool:
+        """В карточках Дрома нет описания: нужные слова ищем, когда откроем само объявление."""
+        return (self.search.site == "drom" and bool(self.include) and bool(self.prefs["deep"])
+                and not search_spec(self.search).get("fallback_model"))
+
+    def learn_prices(self, listings: list[Listing]) -> None:
+        """Добавляет к рынку цены новых объявлений — кроме явного шлака."""
+        text_rules = self.rules - {"cheap", "repost", "dupe", "nophoto"}
+        known = {s.item_id for s in self.samples}
+        for l in listings:
+            if l.price and l.item_id not in known and not junk_rule(l, text_rules, replace(self.ctx, median=None)):
+                self.samples.append(Sample(l.title, l.price, l.item_id))
+
+    def market(self, l: Listing) -> Market | None:
+        return market_for(l.title, self.samples, self.is_auto, l.item_id)
+
+    def look(self, l: Listing, market: Market | None = None) -> Verdict:
+        """Оценка без фильтрации — для карточки и рейтинга."""
+        market = market or self.market(l)
+        a = analyze(l, self.search.url or l.url, market.stats.median if market and market.similar else None)
+        score = score_listing(l, a, market, parse_age(l.date_text, self.now), self.now.year)
+        return Verdict(score=score, market=market, analysis=a)
+
+    def judge(self, l: Listing, repeat: bool = False, check_words: bool = True, check_age: bool = True) -> Verdict:
+        """repeat=True — объявление уже знакомо (второй взгляд, снижение цены): повторы не проверяем."""
+        v = self.look(l)
+        s = self.search
+        if l.item_id in self.hidden:
+            v.reason = "скрыто"
+            return v
+        if l.seller_id and l.seller_id in self.sellers:
+            v.reason = "продавец в вашем чёрном списке"
+            return v
+        ok, why = passes(l, s.min_price, s.max_price, self.include if check_words else [], self.exclude)
+        if ok:
+            ok, why = passes_car_filters(l, self.car)
+        if not ok:
+            v.reason = why
+            return v
+        age = parse_age(l.date_text, self.now)
+        if check_age and age is not None and age > timedelta(hours=int(self.prefs["max_age"])):
+            v.reason = "старое (поднятое/VIP)"
+            return v
+        self.ctx.median = v.market.stats.median if v.market else None
+        v.rule = junk_rule(l, self.rules - {"repost", "dupe"} if repeat else self.rules, self.ctx)
+        if v.rule:
+            v.reason = f"{JUNK_MARK} {RULES[v.rule].reason}"
+            return v
+        if s.below_market and l.price:
+            if v.market:
+                diff, _ = v.market.stats.verdict(l.price)
+                if diff is None or diff > -s.below_market:
+                    v.reason = "не дешевле рынка"
+                    return v
+            elif len(self.samples) >= 20:      # цен уже много, но похожих нет — утверждать «дешевле рынка» нельзя
+                v.reason = "не с чем сравнить цену"
+                return v
+        if s.min_score and v.score and v.score.value < s.min_score:
+            v.reason = f"оценка ниже {s.min_score}"
+        return v
+
+
+def merge_full(card: Listing, full: Listing | None) -> Listing | None:
+    """Карточка из выдачи + страница объявления. None — страница пустая, доверять ей нельзя."""
+    if full is None or not (full.description or full.params):
+        return None
+    return replace(card, price=card.price or full.price, description=full.description or card.description,
+                   address=card.address or full.address, date_text=card.date_text or full.date_text,
+                   image_url=card.image_url or full.image_url, seller=full.seller or card.seller,
+                   seller_type=full.seller_type or card.seller_type, seller_rating=full.seller_rating or card.seller_rating,
+                   seller_id=full.seller_id or card.seller_id, params=full.params, specs=card.specs or full.specs,
+                   closed=full.closed, is_full=True)
+
+
+def _json(raw: str | None) -> dict:
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}

@@ -2,22 +2,28 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import tempfile
+from datetime import datetime
 from html import escape
+from pathlib import Path
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ...db import repo
+from ...db.session import backup as backup_db
 from ...monitor.service import Monitor
 from ...runtime import Runtime, parse_proxy_lines
 from ..callbacks import AdmCB, AdminCB
 from ..keyboards import MENU_BUTTONS, cancel_menu, fmt_interval, main_menu
 
+log = logging.getLogger(__name__)
 router = Router(name="admin")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 MIN_INTERVALS = [60, 120, 180, 300, 600]
@@ -56,7 +62,8 @@ async def home_view(rt: Runtime, monitor: Monitor) -> tuple[str, InlineKeyboardM
     kb.row(_b(f"🌐 Прокси ({len(rt.proxies)})", "px"), _b(f"⚙️ Загрузка: {rt.fetch_mode}", "mode"))
     kb.row(_b(f"⏱ Мин. интервал: {fmt_interval(rt.min_interval)}", "minint"),
            _b(f"🔢 Лимит: {rt.max_searches}", "maxs"))
-    kb.row(_b("📢 Рассылка всем", "bc"), _b("🔄 Обновить", "home"))
+    kb.row(_b("📢 Рассылка всем", "bc"), _b("💾 Резервная копия", "backup"))
+    kb.row(_b("🔄 Обновить", "home"))
     return "\n".join(lines), kb.as_markup()
 
 
@@ -65,6 +72,23 @@ async def _edit(cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup) -> None:
         await cb.message.edit_text(text, reply_markup=kb, link_preview_options=NO_PREVIEW)
     except TelegramBadRequest:
         pass
+
+
+async def _send_backup(cb: CallbackQuery) -> None:
+    """Копия базы прямо в чат: отслеживания, избранное, настройки. Восстановить — положить файл в папку data."""
+    await cb.answer("💾 Готовлю копию…")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / f"avito-{datetime.now():%Y-%m-%d_%H-%M}.sqlite3"
+        try:
+            await backup_db(path)
+            await cb.bot.send_document(
+                cb.from_user.id, FSInputFile(path),
+                caption="💾 <b>Резервная копия базы</b>: пользователи, отслеживания, избранное, настройки и прокси — "
+                        "<b>никому не пересылайте</b>.\n\nВосстановить: остановите бота, положите файл в папку "
+                        "<code>data</code> под именем <code>avito.sqlite3</code> и запустите снова.")
+        except Exception as exc:
+            log.exception("Не удалось сделать резервную копию")
+            await cb.message.answer(f"⚠️ Не получилось сделать копию: {escape(str(exc)[:200])}")
 
 
 @router.message(Command("admin"))
@@ -82,6 +106,9 @@ async def cb_admin(cb: CallbackQuery, callback_data: AdmCB, is_admin: bool, rt: 
         return
     a, v = callback_data.action, callback_data.v
     note = ""
+    if a == "backup":
+        await _send_backup(cb)
+        return
     if a == "invoff":
         await rt.revoke_invites()
         note = "Все неиспользованные приглашения отозваны"

@@ -119,7 +119,7 @@ class CrawlFetcher:
                                         ["2.5 л", "бензин", "АКПП", f"{100 - i} тыс. км"]) for i in range(n, n + 9)]
                              + [drom_card("59999999", "Toyota Camry, 2015", 1_200_000, ["битый, не на ходу"])])
         return search_page([card(str(4_000_000_000 + i), f"iPhone 13 <{i}> & Pro", 40_000 + i * 1000,
-                                 f"Описание {i} — состояние <отличное> & без торга") for i in range(n, n + 9)]
+                                 f"Описание {i} — состояние <отличное> & без торга", seller_id=f"user{i:08d}") for i in range(n, n + 9)]
                            + [card("4999999999", "Чехол для iPhone 13", 900)])
 
     async def test_proxy(self, proxy, url=""):
@@ -138,8 +138,9 @@ class CrawlFetcher:
 TEXT_SAMPLES = {
     "Wiz:active": {"query": ["iphone 13"], "city": ["Нижний Новгород"], "price": ["ерунда", "10к-50000"],
                    "brand": ["тойота"], "model": ["Land Cruiser Prado"], "year": ["когда-то", "2015-2020"],
-                   "confirm": ["Моё <название> & ещё"], "*": ["что-то"]},
-    "EditSearch:price": ["абв", "до 30к"], "EditSearch:words_in": ["pro, max"], "EditSearch:words_out": ["копия, <б>"],
+                   "confirm": ["Моё <название> & ещё"], "extras": ["витрина, <скол>"],
+                   "car": ["космолёт", "автомат, пробег до 120к"], "*": ["что-то"]},
+    "EditSearch:price": ["абв", "до 30к"], "EditSearch:words_in": ["pro, max"], "EditSearch:words_out": ["+копия, <б>"],
     "EditSearch:rename": ["Новое <имя> & ко"], "SettingsForm:signature": ["Яков <3"],
     "SettingsForm:template": ["Ок", "Можно сегодня вечером посмотреть?"], "ProfileForm:city": ["Атлантида", "Казань"],
     "ProfileForm:stop": ["витрина, <реплика>"], "AdminForm:proxies": ["мусор", "1.2.3.4:8000:user:pass"],
@@ -157,7 +158,8 @@ def crawl_cfg(tmp_path):
                     DEFAULT_INTERVAL=300, _env_file=None)
 
 
-async def test_crawl_every_button(db, bot, fake_session, crawl_cfg, caplog):
+@pytest.mark.parametrize("site", ["avito", "drom"])       # две половины интерфейса — чтобы тесты шли параллельно
+async def test_crawl_every_button(db, bot, fake_session, crawl_cfg, caplog, site):
     caplog.set_level(logging.ERROR)
     fetcher = CrawlFetcher()
     monitor = Monitor(bot, fetcher, crawl_cfg)
@@ -184,8 +186,10 @@ async def test_crawl_every_button(db, bot, fake_session, crawl_cfg, caplog):
                     seen.add(data)
                     family = ":".join(data.split(":")[:2])
                     families[family] = families.get(family, 0) + 1
-                    if data.startswith("qs:") and families[family] > 40:
-                        continue   # комбинаций галочек тысячи — достаточно первых 40 на объявление
+                    if data.startswith("qs:"):    # комбинаций галочек тысячи: 40 на первых трёх объявлениях, дальше по 6
+                        cards = sum(1 for f in families if f.startswith("qs:"))
+                        if families[family] > (40 if cards <= 3 else 6):
+                            continue
                     (late if any(x in data for x in LATE) else queue).append(data)
 
     async def feed(update, label: str) -> None:
@@ -218,26 +222,29 @@ async def test_crawl_every_button(db, bot, fake_session, crawl_cfg, caplog):
             harvest(start)
 
     # точки входа: все команды, кнопки меню, ссылки, мастер для обеих площадок
-    entries = ["/start", "/help", "/new", "/searches", "/favorites", "/settings", "/status", "/admin", "/users",
-               "/allow 77", "/deny 77", "/allow abc", "/cancel", "⭐ Избранное", "📊 Статус", "❓ Помощь",
-               "💬 Разобрать объявление", "просто текст без ссылки",
-               "https://www.avito.ru/moskva/telefony?q=iphone+13",
-               "https://www.avito.ru/moskva/telefony/iphone_13_4012345678",
-               "https://auto.drom.ru/region77/toyota/camry/",
-               "https://moscow.drom.ru/toyota/camry/51234567.html",
-               "https://example.com/не-авито"]
+    common = ["/start", "/help", "/new", "/searches", "/favorites", "/digest", "/cancel", "💬 Разобрать объявление"]
+    entries = {
+        "avito": common + ["/settings", "/status", "/admin", "/users", "/allow 77", "/deny 77", "/allow abc", "⭐ Избранное",
+                           "📊 Статус", "❓ Помощь", "просто <текст> & без ссылки", "как дела?",
+                           "https://www.avito.ru/moskva/telefony?q=iphone+13",
+                           "https://www.avito.ru/moskva/telefony/iphone_13_4012345678", "https://example.com/не-авито",
+                           "/new iphone 13 pro до 50к в казани"],
+        "drom": common + ["https://auto.drom.ru/region77/toyota/camry/",
+                          "https://moscow.drom.ru/toyota/camry/51234567.html", "камри от 2018 до 2 млн новосиб <150>"],
+    }[site]
     for text in entries:
         await feed(msg_update(text), text)
 
-    # создаём отслеживания мастером: Авито (телефоны) и Дром — чтобы было что открывать
-    for seq in (["/new", "wz:site:avito", "wz:cat:0"], ["/new", "wz:site:drom", "wz:brand:0"]):
-        for step in seq:
-            await feed(msg_update(step) if step.startswith("/") else cb_update(step), step)
-        for _ in range(8):
-            if await dp.storage.get_state(key) is None:
-                break
-            await feed(cb_update("wz:next:"), "wz:next")
-        await feed(cb_update("wz:save:"), "wz:save")
+    # создаём отслеживания мастером, чтобы было что открывать
+    seq = {"avito": ["/new", "wz:site:avito", "wz:cat:1"], "drom": ["/new", "wz:site:drom", "wz:brand:1"]}[site]
+    for step in seq:
+        await feed(msg_update(step) if step.startswith("/") else cb_update(step), step)
+    for _ in range(9):
+        if await dp.storage.get_state(key) is None:
+            break
+        await feed(cb_update("wz:next:"), "wz:next")
+    await feed(cb_update("wz:save:"), "wz:save")
+    assert await repo.count_searches(1) >= 2
 
     # новые объявления → карточки с кнопками «вопросы продавцу», избранное, скрыть…
     for search in await repo.list_searches(1):
@@ -254,8 +261,9 @@ async def test_crawl_every_button(db, bot, fake_session, crawl_cfg, caplog):
         await feed(cb_update(data), data)
 
     # второй проход: экраны, которые появляются только после действий (избранное, новые карточки)
-    for text in ("/favorites", "/searches", "/settings", "/status", "/admin"):
+    for text in ("/favorites", "/searches", "/digest", *(("/settings", "/status", "/admin") if site == "avito" else ())):
         await feed(msg_update(text), text)
+    await feed(cb_update("sl:list:0"), "sl:list")
     while (queue or late) and pressed < 3000:
         data = queue.popleft() if queue else late.popleft()
         pressed += 1

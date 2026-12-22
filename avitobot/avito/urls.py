@@ -149,7 +149,20 @@ _CITIES = {
     "tyumen": "Тюмень", "saratov": "Саратов", "tolyatti": "Тольятти", "izhevsk": "Ижевск", "barnaul": "Барнаул",
     "irkutsk": "Иркутск", "habarovsk": "Хабаровск", "vladivostok": "Владивосток", "yaroslavl": "Ярославль",
     "tomsk": "Томск", "orenburg": "Оренбург", "kemerovo": "Кемерово", "ryazan": "Рязань", "penza": "Пенза",
-    "lipetsk": "Липецк", "tula": "Тула", "kaliningrad": "Калининград", "sochi": "Сочи", "rossiya": "Вся Россия",
+    "lipetsk": "Липецк", "tula": "Тула", "kaliningrad": "Калининград", "sochi": "Сочи", "tver": "Тверь",
+    "bryansk": "Брянск", "kursk": "Курск", "belgorod": "Белгород", "smolensk": "Смоленск", "kaluga": "Калуга",
+    "orel": "Орёл", "vladimir": "Владимир", "ivanovo": "Иваново", "kostroma": "Кострома", "vologda": "Вологда",
+    "cherepovets": "Череповец", "arhangelsk": "Архангельск", "murmansk": "Мурманск", "petrozavodsk": "Петрозаводск",
+    "pskov": "Псков", "velikiy_novgorod": "Великий Новгород", "cheboksary": "Чебоксары", "saransk": "Саранск",
+    "yoshkar-ola": "Йошкар-Ола", "kirov": "Киров", "ulyanovsk": "Ульяновск", "astrahan": "Астрахань",
+    "stavropol": "Ставрополь", "tambov": "Тамбов", "syktyvkar": "Сыктывкар", "surgut": "Сургут",
+    "nizhnevartovsk": "Нижневартовск", "kurgan": "Курган", "magnitogorsk": "Магнитогорск",
+    "nizhniy_tagil": "Нижний Тагил", "naberezhnye_chelny": "Набережные Челны", "sterlitamak": "Стерлитамак",
+    "novokuznetsk": "Новокузнецк", "chita": "Чита", "ulan-ude": "Улан-Удэ", "yakutsk": "Якутск",
+    "blagoveschensk": "Благовещенск", "abakan": "Абакан", "bratsk": "Братск", "angarsk": "Ангарск",
+    "novorossiysk": "Новороссийск", "taganrog": "Таганрог", "volzhskiy": "Волжский", "mahachkala": "Махачкала",
+    "simferopol": "Симферополь", "sevastopol": "Севастополь", "yuzhno-sahalinsk": "Южно-Сахалинск",
+    "rossiya": "Вся Россия",
     "all": "Вся Россия",
 }
 
@@ -160,7 +173,7 @@ def suggest_search_name(url: str) -> str:
     segments = [s for s in p.path.split("/") if s]
     parts: list[str] = []
     if q.get("q"):
-        parts.append(f"«{q['q'][:40]}»")
+        parts.append(q["q"][:40])
     elif len(segments) > 1:
         last = segments[-1]
         if "-ASg" in last or last.startswith("ASg"):  # закодированные фильтры

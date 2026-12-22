@@ -10,7 +10,7 @@ import re
 
 from bs4 import BeautifulSoup, Tag
 
-from ..avito.parser import Listing, clean_multiline, clean_text, parse_price
+from ..avito.parser import CLOSED_RE, Listing, clean_multiline, clean_text, parse_price, seller_id_from, text_without
 from .urls import extract_item_id, normalize_item_url
 
 _HREF_RE = re.compile(r"drom\.ru/.*?/\d{6,12}\.html|^/.*?/\d{6,12}\.html")
@@ -142,21 +142,27 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
                 params[k] = v
 
     description = ""
+    desc_block = None
     for tag in soup.find_all(string=re.compile(r"^\s*Дополнительно:?\s*$")):
         block = tag.find_parent(["span", "div", "th", "td"])
         nxt = block.find_next_sibling() if block else None
         if nxt:
+            desc_block = nxt
             description = clean_multiline(nxt.get_text("\n", strip=True), 3500)
             break
     if not description:
         description = clean_multiline(ld_description or meta("og:description"), 3500)
 
+    # Слова «Автосалоны»/«Дилеры» есть в меню любой страницы Дрома, поэтому верим только разметке продавца
     seller_type = ""
-    page_text = soup.get_text(" ", strip=True).lower()
-    if "собственник" in page_text or "частное лицо" in page_text:
-        seller_type = "Частное лицо"
-    elif "автосалон" in page_text or "дилер" in page_text:
+    page_text = text_without(soup, desc_block)
+    seller_block = soup.select_one('[data-ftid*="seller"], [data-ftid*="dealer"], [data-ftid*="owner"]')
+    own = _txt(seller_block).lower()
+    if soup.select_one('[data-ftid*="dealer"]') or re.search(r"автосалон|официальный дилер|компания", own):
         seller_type = "Компания"
+    elif re.search(r"\b(?:собственник|частное лицо)\b", page_text, re.I):
+        seller_type = "Частное лицо"
+    closed = bool(CLOSED_RE.search(page_text[:6000]))
 
     city = params.pop("Город", "")
     specs = ", ".join(v for k, v in params.items() if k in {"Двигатель", "Коробка передач", "Привод", "Пробег, км", "Пробег"})
@@ -170,4 +176,5 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
         item_id=item_id or "", title=clean_text(title, 200) or "Автомобиль", url=normalize_item_url(url) if url else "",
         price=price, description=description, address=city, image_url=image, seller_type=seller_type,
         params=params, is_full=True, site="drom", specs=clean_text(specs, 300),
+        seller_id=seller_id_from(seller_block), closed=closed,
     )

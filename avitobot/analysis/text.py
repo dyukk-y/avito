@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from ..avito.parser import Listing
 from ..avito.urls import detect_category
+from .lang import affirmed
 
 
 def _rx(*patterns: str) -> re.Pattern:
@@ -74,18 +75,18 @@ RED_FLAGS: list[tuple[re.Pattern, str]] = [
      "Оплата переводом/по ссылке — не переходите по ссылкам от продавца"),
     (_rx(r"только доставк", r"не встречаюсь", r"встреч\w* не", r"лично не"),
      "Только доставка, без встречи — проверьте товар при получении"),
-    (_rx(r"в другом город", r"нахожусь в", r"сейчас не в город", r"уехал", r"командировк"),
+    (_rx(r"в другом город", r"нахожусь в (?:отъезд|командировк|друг)", r"сейчас не в город", r"\bуехал", r"\bв командировк"),
      "Продавец «в другом городе» — классика мошенничества при низкой цене"),
-    (_rx(r"lux ?копия|люкс ?копия|реплик|копия 1[:в]1|1:1"), "Это копия/реплика, а не оригинал"),
-    (_rx(r"на запчаст", r"не включается", r"утопл", r"после воды", r"залит"), "Товар неисправен / на запчасти"),
+    (_rx(r"lux ?копия|люкс ?копия|реплик|копия 1[:в]1|\b1:1\b|люкс качеств"), "Это копия/реплика, а не оригинал"),
+    (_rx(r"на запчаст", r"не включается", r"утопл", r"после воды", r"\bзалит(?:а|о|ый|ая)?\b"), "Товар неисправен / на запчасти"),
 ]
 
 # Для автомобилей (Дром и авто на Авито) — свои тревожные признаки
 AUTO_FLAGS: list[tuple[re.Pattern, str]] = [
     (_rx(r"дубликат\w*\s+птс", r"птс\s*[-—:]?\s*дубликат", r"\bдубликат\b"),
      "ПТС — дубликат: спросите причину и сверьте историю владельцев"),
-    (_rx(r"без\s+(птс|документ)", r"документ\w*\s+(утерян|нет)", r"нет\s+птс"), "Без документов — поставить на учёт будет сложно"),
-    (_rx(r"\bзалог", r"\bкредит\w*\s+(не\s+)?(закрыт|погашен)", r"\bв\s+кредите\b"),
+    (_rx(r"без\s+(птс|документ)", r"документ\w*\s+(утер|нет\b)", r"нет\s+птс"), "Без документов — поставить на учёт будет сложно"),
+    (_rx(r"\bзалог\w*\b(?!\s+(?:успех|хорош))", r"\bкредит\w*\s+(?:еще\s+)?не\s+(закрыт|погаш|выплач)", r"\bв\s+кредите\b"),
      "Упоминается залог/кредит — проверьте авто в реестре залогов (reestr-zalogov.ru)"),
     (_rx(r"не\s+растамож", r"без\s+растаможк"), "Не растаможен — дополнительные расходы и риски"),
     (_rx(r"\bзапрет\w*\s+на\s+рег", r"\bарест"), "Есть ограничения на регистрацию — проверьте на сайте ГИБДД"),
@@ -113,13 +114,18 @@ class Analysis:
 
 _CONDITION_WORDS = [
     (re.compile(r"запечатан|не распечат|в плёнке|в пленке", re.I), "новое, запечатано"),
-    (re.compile(r"\bнов(ый|ая|ое|ые)\b(?! год)", re.I), "новое"),
+    # «купил новый», «новая резина» — это не состояние товара: слово должно стоять отдельно или в начале фразы
+    (re.compile(r"(?:\A|[.!\n]\s*)[^.!\n]{0,12}?\bнов(?:ый|ая|ое|ые)\b(?=\s*(?:[,.!\n(]|$|в\s|с\s|из\s|не\s))|"
+                r"(?:абсолютно|совершенно|полностью|состояни\w*\s*[:—-]?)\s*нов", re.I), "новое"),
     (re.compile(r"как нов", re.I), "как новое"),
     (re.compile(r"идеальн", re.I), "идеальное"),
     (re.compile(r"отличн", re.I), "отличное"),
     (re.compile(r"хорош", re.I), "хорошее"),
     (re.compile(r"\bб[\\/.]?у\b|\bбу\b", re.I), "б/у"),
 ]
+
+
+_NEW_IN_TITLE = re.compile(r"\bнов(?:ый|ая|ое|ые)\b(?!\s+год)", re.I)
 
 
 def analyze(listing: Listing, search_url: str | None = None, median_price: int | None = None) -> Analysis:
@@ -155,15 +161,17 @@ def analyze(listing: Listing, search_url: str | None = None, median_price: int |
         a.mentioned.add("location")
 
     if not a.condition:
-        for rx, label in _CONDITION_WORDS:
-            if rx.search(text):
+        if _NEW_IN_TITLE.search(listing.title):
+            a.condition = "новое"
+        for rx, label in _CONDITION_WORDS if not a.condition else ():
+            if affirmed(rx, text):
                 a.condition = label
                 break
     a.is_new = a.condition.startswith("нов")
 
     drom = listing.site == "drom"
     for rx, why in RED_FLAGS:
-        if not rx.search(text):
+        if not affirmed(rx, text):       # «без предоплаты», «в WhatsApp не общаюсь» — это не тревожный признак
             continue
         if drom and why.startswith("Зовёт общаться"):
             continue  # на Дроме звонить и писать в мессенджеры — норма
@@ -172,7 +180,7 @@ def analyze(listing: Listing, search_url: str | None = None, median_price: int |
         a.flags.append(why)
     if category == "auto":
         for rx, why in AUTO_FLAGS:
-            if rx.search(text) and why not in a.flags:
+            if affirmed(rx, text) and why not in a.flags:
                 a.flags.append(why)
     if median_price and listing.price and listing.price < median_price * 0.45:
         a.flags.append("Цена более чем вдвое ниже обычной по этому поиску — будьте осторожны")

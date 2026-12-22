@@ -56,7 +56,7 @@ async def test_start_and_add_search_by_link(env):
     card_params = s.sent("SendMessage")[1]
     assert any(b.get("url") == "https://www.avito.ru/moskva/telefony?q=iphone&s=104" for b in buttons(card_params))
     searches = await repo.list_searches(1)
-    assert len(searches) == 1 and searches[0].name == "«iphone» · Москва"
+    assert len(searches) == 1 and searches[0].name == "iphone · Москва"
 
     # дубликат не создаётся
     s.clear()
@@ -229,7 +229,7 @@ async def test_check_now_status_full_and_favorites(env):
 
     s.clear()
     await send(msg_update("📊 Статус"))
-    assert "«iphone» · Москва" in s.texts()[0] and "в выдаче 1" in s.texts()[0]
+    assert "iphone · Москва" in s.texts()[0] and "в выдаче 1" in s.texts()[0]
 
     item = (await repo.known_items(sid, ["4012345678"]))["4012345678"]
     fetcher.pages["https://www.avito.ru/moskva/telefony/iphone_13_4012345678"] = ITEM_PAGE

@@ -27,6 +27,7 @@ COMMANDS = [
     BotCommand(command="searches", description="Мои отслеживания"),
     BotCommand(command="new", description="Новое отслеживание"),
     BotCommand(command="favorites", description="Избранное"),
+    BotCommand(command="digest", description="Сводка за сутки и лучшее"),
     BotCommand(command="settings", description="Настройки"),
     BotCommand(command="status", description="Статус мониторинга"),
     BotCommand(command="cancel", description="Отменить ввод"),

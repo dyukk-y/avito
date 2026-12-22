@@ -5,7 +5,7 @@ from aiogram.filters.callback_data import CallbackData
 
 
 class ItemCB(CallbackData, prefix="it"):
-    action: str   # q — вопросы, fav, hide, full — подробнее
+    action: str   # q — вопросы, fav, full — подробнее, hide — кнопка карточек прошлых версий
     pk: int
 
 
@@ -19,18 +19,18 @@ class QCB(CallbackData, prefix="qs"):
 
 
 class SearchCB(CallbackData, prefix="se"):
-    action: str   # open, toggle, interval, setint, price, words_in, words_out, market, rename, check, del, delok, list
+    action: str   # open, filters, toggle, interval, setint, price, words_in, words_out, market, score, exact, best, …
     id: int = 0
     v: int = 0
 
 
 class SetCB(CallbackData, prefix="st"):
-    action: str   # quiet, style, photos, drop, sign, tpl, tpladd, tpldel, back
+    action: str   # quiet, digest, style, photos, sign, tpl, tpladd, tpldel, back
     v: int = 0
 
 
 class FavCB(CallbackData, prefix="fv"):
-    action: str   # del, q
+    action: str   # del, clean
     id: int
 
 
@@ -57,3 +57,16 @@ class JunkCB(CallbackData, prefix="jk"):
     sc: str
     a: str
     k: str = ""
+
+
+class FB(CallbackData, prefix="fb"):
+    """Обратная связь по объявлению: «не то» → почему → бот подстраивает фильтры. pk — объявление, v — номер слова."""
+    a: str        # menu, hide, seller, price, words, word, back, restore
+    pk: int
+    v: int = 0
+
+
+class SellerCB(CallbackData, prefix="sl"):
+    """Чёрный список продавцов."""
+    a: str        # list, del
+    v: int = 0

@@ -30,6 +30,10 @@ class User(Base):
     # Отдельные настройки для Авито и Дрома (JSON, см. avitobot/prefs.py)
     site_prefs: Mapped[str] = mapped_column(Text, default="")
 
+    # Ежедневная сводка: час (местное время) или NULL — выключена
+    digest_hour: Mapped[int | None] = mapped_column(Integer)
+    digest_last: Mapped[str] = mapped_column(String(10), default="")    # дата последней сводки, ГГГГ-ММ-ДД
+
     searches: Mapped[list["Search"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 
 
@@ -59,6 +63,8 @@ class Search(Base):
     include_words: Mapped[str] = mapped_column(Text, default="")
     exclude_words: Mapped[str] = mapped_column(Text, default="")
     below_market: Mapped[int] = mapped_column(Integer, default=0)  # слать только если дешевле рынка на N%
+    scope_at: Mapped[datetime | None] = mapped_column(DateTime)    # с какого момента действует нынешняя выдача (ссылку меняли)
+    min_score: Mapped[int] = mapped_column(Integer, default=0)     # слать только с оценкой не ниже N (0 — все)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     initialized: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -102,6 +108,9 @@ class Item(Base):
     notified: Mapped[bool] = mapped_column(Boolean, default=False)
     fp: Mapped[str] = mapped_column(String(250), default="", index=True)   # отпечаток для поиска перевыложенных
     skip_reason: Mapped[str] = mapped_column(String(80), default="")      # почему не прислано
+    seller_id: Mapped[str] = mapped_column(String(80), default="")        # профиль продавца — для «не показывать продавца»
+    # Цена, от которой считаем снижение: последняя, о которой знает пользователь
+    base_price: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class Favorite(Base):
@@ -115,6 +124,20 @@ class Favorite(Base):
     url: Mapped[str] = mapped_column(Text)
     price: Mapped[int | None] = mapped_column(BigInteger)
     added_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    first_price: Mapped[int | None] = mapped_column(BigInteger)            # цена, когда добавили
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime)          # когда бот последний раз открывал объявление
+    gone: Mapped[bool] = mapped_column(Boolean, default=False)             # снято с публикации
+
+
+class BlockedSeller(Base):
+    """Продавцы, чьи объявления пользователь больше не хочет видеть."""
+    __tablename__ = "blocked_sellers"
+    __table_args__ = (UniqueConstraint("user_id", "seller_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    seller_id: Mapped[str] = mapped_column(String(80))
+    name: Mapped[str] = mapped_column(String(128), default="")
 
 
 class Hidden(Base):

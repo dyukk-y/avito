@@ -20,13 +20,14 @@ AUTO_CATS = {"avtomobili", "mototsikly_i_mototehnika"}
 
 def defaults(site: str, settings: Settings, user: User | None = None) -> dict:
     return {
-        "junk": sorted(J.preset(site, J.DEFAULT_LEVEL)),
+        "junk": J.DEFAULT_LEVEL,                        # уровень или свой список правил
         "city": None,                                   # Авито: slug города; Дром: код региона
         "interval": max(settings.DEFAULT_INTERVAL, settings.MIN_INTERVAL),
         "max_age": settings.MAX_ITEM_AGE_HOURS if site == "avito" else max(settings.MAX_ITEM_AGE_HOURS, 48),
         "drop": 3 if (user is None or user.notify_price_drop) else 0,
         "silent": False,
         "stop": "",
+        "deep": True,                                   # 🔬 открывать объявление и проверять полный текст
     }
 
 
@@ -46,7 +47,26 @@ def site_prefs(user: User | None, site: str, settings: Settings) -> dict:
     own = _stored(user).get(site)
     if isinstance(own, dict):
         merged.update({k: v for k, v in own.items() if k in merged})
+    merged["junk"] = sorted(resolve_rules(site, merged["junk"]))
     return merged
+
+
+def resolve_rules(site: str, value) -> set[str]:
+    """Уровень («strict») или список правил → набор правил. Список, совпадающий с уровнем прошлой версии,
+    считается этим уровнем — тогда новые правила подключаются сами."""
+    if isinstance(value, str):
+        return J.preset(site, value if value in J.LEVELS else J.DEFAULT_LEVEL)
+    rules = {k for k in (value or []) if k in J.RULES}
+    for level, old in J.LEGACY_PRESETS.get(site, {}).items():
+        if rules == old:
+            return J.preset(site, level)
+    return rules
+
+
+def pack_rules(site: str, rules: set[str]) -> str | list[str]:
+    """Что хранить: название уровня, если набор с ним совпадает, иначе сам список."""
+    level = J.level_of(site, rules)
+    return level if level in J.LEVELS else sorted(rules)
 
 
 def with_pref(user: User, site: str, key: str, value) -> str:
@@ -58,7 +78,7 @@ def with_pref(user: User, site: str, key: str, value) -> str:
 
 # --------------------------------------------------------------- фильтр шлака для отслеживания
 
-def parse_rules(raw: str | None) -> set[str] | None:
+def parse_rules(raw: str | None, site: str = "avito") -> set[str] | None:
     """None — наследовать от профиля площадки; set() — фильтр выключен."""
     if not raw:
         return None
@@ -66,27 +86,38 @@ def parse_rules(raw: str | None) -> set[str] | None:
         data = json.loads(raw)
     except ValueError:
         return None
-    return {k for k in data if k in J.RULES} if isinstance(data, list) else None
+    return resolve_rules(site, data) if isinstance(data, (list, str)) else None
 
 
-def dump_rules(rules: set[str] | None) -> str:
-    return "" if rules is None else json.dumps(sorted(rules))
+def dump_rules(rules: set[str] | None, site: str = "avito") -> str:
+    return "" if rules is None else json.dumps(pack_rules(site, rules))
+
+
+def own_rules(search: Search) -> set[str] | None:
+    """Собственный набор правил отслеживания или None — как в профиле площадки."""
+    return parse_rules(search.junk, search.site or "avito")
+
+
+def search_spec(search: Search) -> dict:
+    try:
+        spec = json.loads(search.spec) if search.spec else {}
+    except ValueError:
+        return {}
+    return spec if isinstance(spec, dict) else {}
 
 
 def search_rules(search: Search, user: User | None, settings: Settings) -> set[str]:
-    own = parse_rules(search.junk)
-    if own is not None:
-        return own
-    return set(site_prefs(user, search.site or "avito", settings)["junk"])
+    own = own_rules(search)
+    rules = own if own is not None else set(site_prefs(user, search.site or "avito", settings)["junk"])
+    if search_spec(search).get("exact"):         # «📐 Только эта версия» из мастера
+        rules = rules | {"variant"}
+    return rules
 
 
 def search_query(search: Search) -> str:
     """Что пользователь ищет: запрос мастера или параметр q из ссылки."""
-    try:
-        spec = json.loads(search.spec) if search.spec else {}
-    except ValueError:
-        spec = {}
-    if isinstance(spec, dict) and spec.get("query"):
+    spec = search_spec(search)
+    if spec.get("query"):
         return str(spec["query"])
     try:
         return parse_qs(urlparse(search.url).query).get("q", [""])[0]
@@ -97,18 +128,14 @@ def search_query(search: Search) -> str:
 def search_is_auto(search: Search) -> bool:
     if (search.site or "avito") == "drom":
         return True
-    try:
-        spec = json.loads(search.spec) if search.spec else {}
-    except ValueError:
-        spec = {}
-    if isinstance(spec, dict) and spec.get("cat") in AUTO_CATS:
+    if search_spec(search).get("cat") in AUTO_CATS:
         return True
     path = urlparse(search.url or "").path
     return any(f"/{c}" in path for c in AUTO_CATS)
 
 
 def junk_label(search: Search, user: User | None, settings: Settings) -> str:
-    own = parse_rules(search.junk)
+    own = own_rules(search)
     site = search.site or "avito"
     rules = own if own is not None else set(site_prefs(user, site, settings)["junk"])
     level = J.LEVEL_TITLES[J.level_of(site, rules)]

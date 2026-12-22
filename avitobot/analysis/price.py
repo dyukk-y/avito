@@ -36,9 +36,9 @@ def _percentile(sorted_vals: list[int], q: float) -> int:
     return int(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo))
 
 
-def compute_stats(prices: list[int]) -> PriceStats | None:
+def compute_stats(prices: list[int], min_samples: int = MIN_SAMPLES) -> PriceStats | None:
     vals = sorted(p for p in prices if p and p > 0)
-    if len(vals) < MIN_SAMPLES:
+    if len(vals) < min_samples:
         return None
     # отбрасываем явные выбросы («1 ₽», «999 999 999 ₽»)
     q1, q3 = _percentile(vals, 0.25), _percentile(vals, 0.75)

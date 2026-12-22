@@ -1,6 +1,8 @@
 """Площадки (Авито, Дром): единая точка для ссылок и парсеров."""
 from __future__ import annotations
 
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
 from .avito import parser as avito_parser
 from .avito import urls as avito_urls
 from .avito.parser import Listing
@@ -49,6 +51,17 @@ def normalize_search(site: str, url: str) -> str:
 
 def normalize_item(site: str, url: str) -> str:
     return drom_urls.normalize_item_url(url) if site == "drom" else avito_urls.normalize_item_url(url)
+
+
+def page_url(site: str, url: str, page: int) -> str:
+    """Следующие страницы выдачи: Авито — ?p=2, Дром — …/page2/."""
+    if page <= 1:
+        return url
+    p = urlparse(url)
+    if site == "drom":
+        return urlunparse(p._replace(path=p.path.rstrip("/") + f"/page{page}/"))
+    params = [(k, v) for k, v in parse_qsl(p.query) if k != "p"] + [("p", str(page))]
+    return urlunparse(p._replace(query=urlencode(params)))
 
 
 def item_id(site: str, url: str) -> str | None:

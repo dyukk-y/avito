@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 
 from ..avito.parser import Listing
+from .lang import affirmed, rx
 
 GEARBOX = {
     "auto": ("АКПП", re.compile(r"\bакпп\b|\bat\b|автомат", re.I)),
@@ -24,15 +25,18 @@ DRIVE = {
     "rear": ("Задний", re.compile(r"задн|\brwd\b", re.I)),
     "4wd": ("Полный", re.compile(r"полн|\b4wd\b|\bawd\b|4x4|4х4", re.I)),
 }
-DAMAGED_RE = re.compile(r"\bбит(ый|ая|ое)\b|не\s+на\s+ходу|после\s+дтп|требует\s+(ремонта|вложений)|на\s+запчаст|"
-                        r"утоплен|после\s+пожара|под\s+восстановлени|не\s+заводится", re.I)
-# Отрицания, которые частники пишут постоянно: «не битая», «вложений не требует», «без ДТП»
-NOT_DAMAGED_RE = re.compile(r"\bне\s+бит(ый|ая|ое)\b|\bне\s+требует\s+(ремонта|вложений)|\bвложений\s+не\s+требует|"
-                            r"\bбез\s+дтп\b|\bне\s+был\w*\s+(в\s+дтп|после\s+дтп)", re.I)
+DAMAGED_RE = rx(
+    r"\bбит(?:ый|ая|ое|ую|ого)\b", r"не\s+на\s+ходу", r"\bпосле\s+(?:дтп|аварии|пожара|наводнени)", r"\bтотал\b|тотальн\w+\s+(?:дтп|поврежд)",
+    r"требу\w+\s+(?:(?:капитальн|кузовн|серьезн|полн)\w+\s+)?(?:ремонта|вложений|восстановлени)", r"\bна\s+запчаст", r"утоплен", r"под\s+восстановлени",
+    r"не\s+заводится", r"\b(?:двигател|мотор|двс|акпп|коробк)\w*\s+(?:стукан|стучит|заклин|клин|умер|неисправ|под\s+замен)",
+    r"\bконструктор\b", r"\bв\s+разбор\b", r"\bразбира\w+\s+на\s+запчаст", r"\b(?:с|об)горел", r"\bдтп\s+в\s+(?:перед|зад|бок)")
 
 
 def is_damaged(text: str) -> bool:
-    return bool(DAMAGED_RE.search(NOT_DAMAGED_RE.sub(" ", text)))
+    """Битая / не на ходу. «Не битая», «ДТП не было», «битых элементов нет» — это целая машина."""
+    return affirmed(DAMAGED_RE, text) is not None
+
+
 _YEAR_RE = re.compile(r"(?:,\s*|\b)((?:19[89]|20[0-3])\d)\b")
 _KM_RE = re.compile(r"(\d[\d\s ]*(?:[.,]\d)?)\s*(тыс\.?)?\s*км\b", re.I)
 
@@ -49,8 +53,8 @@ class CarFacts:
 
 
 def _match(table: dict, text: str) -> str:
-    for key, (_, rx) in table.items():
-        if rx.search(text):
+    for key, (_, pattern) in table.items():
+        if pattern.search(text):
             return key
     return ""
 
@@ -69,9 +73,17 @@ def car_facts(l: Listing) -> CarFacts:
     if m:
         num = float(re.sub(r"[\s ]", "", m.group(1)).replace(",", "."))
         f.mileage = int(num * 1000) if m.group(2) else int(num)
-    f.gearbox = _match(GEARBOX, text)
-    f.fuel = _match(FUEL, text)
-    f.drive = _match(DRIVE, text)
+    # Сначала — подписанные характеристики и строка из карточки: в названии «ГАЗ» — это марка, а не топливо,
+    # а «передние стеклоподъёмники» в комплектации — не привод
+    def pick(table: dict, *names: str) -> str:
+        own = " ".join(v for k, v in l.params.items() if k.lower().startswith(names))
+        return _match(table, own) or _match(table, l.specs) or _match(table, l.title)
+
+    f.gearbox = pick(GEARBOX, "коробка", "кпп", "трансмис")
+    f.fuel = pick(FUEL, "тип двигателя", "двигатель", "топливо")
+    if f.fuel == "gas" and l.title.lower().lstrip().startswith("газ") and "гбо" not in l.specs.lower():
+        f.fuel = ""
+    f.drive = pick(DRIVE, "привод")
     f.damaged = is_damaged(f"{text} {l.description}")
     f.is_new = bool(re.search(r"\bнов(ый|ая|ое)\b|без пробега", text, re.I))
     return f

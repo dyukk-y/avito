@@ -4,7 +4,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardBu
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ..db.models import Search, User
-from .callbacks import AdmCB, JunkCB, SearchCB, SetCB, SiteCB
+from .callbacks import AdmCB, JunkCB, SearchCB, SellerCB, SetCB, SiteCB
 
 BTN_SEARCHES = "🔎 Мои отслеживания"
 BTN_NEW = "➕ Новое отслеживание"
@@ -20,6 +20,8 @@ MENU_BUTTONS = {BTN_SEARCHES, BTN_NEW, BTN_FAV, BTN_LINK, BTN_SETTINGS, BTN_STAT
 INTERVALS = [120, 180, 300, 600, 900, 1800, 3600]
 QUIET_PRESETS = [(None, None), (23, 8), (0, 9), (22, 7), (1, 7)]
 MARKET_STEPS = [0, 10, 20, 30]
+SCORE_STEPS = [0, 50, 65, 80]
+DIGEST_HOURS = [None, 9, 12, 18, 21]
 
 
 def main_menu() -> ReplyKeyboardMarkup:
@@ -29,7 +31,7 @@ def main_menu() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=BTN_LINK), KeyboardButton(text=BTN_FAV)],
             [KeyboardButton(text=BTN_SETTINGS), KeyboardButton(text=BTN_STATUS), KeyboardButton(text=BTN_HELP)],
         ],
-        resize_keyboard=True, is_persistent=True, input_field_placeholder="Ссылка с Авито/Дрома или кнопка меню…",
+        resize_keyboard=True, is_persistent=True, input_field_placeholder="iphone 13 до 50к москва",
     )
 
 
@@ -56,29 +58,35 @@ def searches_list(searches: list[Search]) -> InlineKeyboardMarkup:
 
 
 def search_card(s: Search) -> InlineKeyboardMarkup:
+    def b(text: str, action: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(text=text, callback_data=SearchCB(action=action, id=s.id).pack())
+
     kb = InlineKeyboardBuilder()
-    kb.row(InlineKeyboardButton(text="⏸ Пауза" if s.is_active else "▶️ Запустить",
-                                callback_data=SearchCB(action="toggle", id=s.id).pack()),
-           InlineKeyboardButton(text="🔄 Проверить сейчас", callback_data=SearchCB(action="check", id=s.id).pack()))
-    kb.row(InlineKeyboardButton(text="🧩 Параметры", callback_data=SearchCB(action="params", id=s.id).pack()),
-           InlineKeyboardButton(text="📊 Аналитика", callback_data=SearchCB(action="stats", id=s.id).pack()),
-           InlineKeyboardButton(text="📋 Последние", callback_data=SearchCB(action="last", id=s.id).pack()))
-    kb.row(InlineKeyboardButton(text=f"⏱ {fmt_interval(s.interval)}", callback_data=SearchCB(action="interval", id=s.id).pack()),
-           InlineKeyboardButton(text="💰 Цена", callback_data=SearchCB(action="price", id=s.id).pack()),
-           InlineKeyboardButton(text=f"🔥 −{s.below_market}%" if s.below_market else "🔥 Выгодные",
-                                callback_data=SearchCB(action="market", id=s.id).pack()))
-    kb.row(InlineKeyboardButton(text="✅ Нужные слова", callback_data=SearchCB(action="words_in", id=s.id).pack()),
-           InlineKeyboardButton(text="🚫 Стоп-слова", callback_data=SearchCB(action="words_out", id=s.id).pack()))
-    kb.row(InlineKeyboardButton(text="🧹 Фильтр шлака", callback_data=JunkCB(sc=f"s{s.id}", a="show").pack()),
-           InlineKeyboardButton(text=f"🗑 Отсеяно: {s.junk_total or 0}",
-                                callback_data=SearchCB(action="skipped", id=s.id).pack()))
-    kb.row(InlineKeyboardButton(text="🔕 Без звука" if s.silent else "🔔 Со звуком",
-                                callback_data=SearchCB(action="silent", id=s.id).pack()),
-           InlineKeyboardButton(text="✏️ Название", callback_data=SearchCB(action="rename", id=s.id).pack()),
-           InlineKeyboardButton(text="📄 Копия", callback_data=SearchCB(action="dup", id=s.id).pack()))
-    kb.row(InlineKeyboardButton(text="🌐 Открыть на сайте", url=s.url),
-           InlineKeyboardButton(text="🗑 Удалить", callback_data=SearchCB(action="del", id=s.id).pack()))
-    kb.row(InlineKeyboardButton(text="⬅️ Все отслеживания", callback_data=SearchCB(action="list").pack()))
+    kb.row(b("⏸ Пауза" if s.is_active else "▶️ Запустить", "toggle"), b("🔄 Проверить сейчас", "check"))
+    kb.row(b("🏆 Лучшее сейчас", "best"), b("📋 Последние", "last"))
+    kb.row(b("🎛 Фильтры ›", "filters"), b("🧩 Параметры", "params"))
+    kb.row(b("📊 Аналитика", "stats"), b(f"🗑 Отсеяно: {s.junk_total or 0}", "skipped"))
+    kb.row(b(f"⏱ {fmt_interval(s.interval)}", "interval"), b("🔕 Без звука" if s.silent else "🔔 Со звуком", "silent"))
+    kb.row(b("✏️ Название", "rename"), b("📄 Копия", "dup"), InlineKeyboardButton(text="🌐 На сайте", url=s.url))
+    kb.row(b("⬅️ Все отслеживания", "list"), b("🗑 Удалить", "del"))
+    return kb.as_markup()
+
+
+def filters_kb(s: Search, junk: str, price: str, n_in: int, n_out: int, exact: bool | None) -> InlineKeyboardMarkup:
+    """Все фильтры отслеживания на одном экране; exact=None — «только эта версия» здесь не имеет смысла."""
+    def b(text: str, action: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(text=text, callback_data=SearchCB(action=action, id=s.id).pack())
+
+    kb = InlineKeyboardBuilder()
+    kb.row(b(f"💰 Цена: {price}", "price"))
+    kb.row(InlineKeyboardButton(text=f"🧹 Фильтр шлака: {junk} ›", callback_data=JunkCB(sc=f"s{s.id}", a="show").pack()))
+    kb.row(b(f"🔥 Дешевле рынка: {'на ' + str(s.below_market) + '%+' if s.below_market else 'все'}", "market"),
+           b(f"🏅 Оценка: {'от ' + str(s.min_score) if s.min_score else 'любая'}", "score"))
+    kb.row(b("✅ Нужные слова" + (f" · {n_in}" if n_in else ""), "words_in"),
+           b("🚫 Стоп-слова" + (f" · {n_out}" if n_out else ""), "words_out"))
+    if exact is not None:
+        kb.row(b(("✅ " if exact else "▫️ ") + "📐 Только эта версия (без Pro/Max/Plus…)", "exact"))
+    kb.row(b("🗑 Что отсеяно", "skipped"), b("⬅️ К отслеживанию", "open"))
     return kb.as_markup()
 
 
@@ -112,12 +120,15 @@ def settings_kb(user: User, is_admin: bool = False) -> InlineKeyboardMarkup:
     kb.row(InlineKeyboardButton(text="🟢 Авито — мои настройки", callback_data=SiteCB(site="avito", a="show").pack()),
            InlineKeyboardButton(text="🚗 Дром — мои настройки", callback_data=SiteCB(site="drom", a="show").pack()))
     kb.row(InlineKeyboardButton(text=f"🌙 Тихие часы: {quiet_label(user)}", callback_data=SetCB(action="quiet").pack()))
+    kb.row(InlineKeyboardButton(text="📅 Сводка дня: " + (f"в {user.digest_hour}:00" if user.digest_hour is not None else "выкл"),
+                                callback_data=SetCB(action="digest").pack()))
     kb.row(InlineKeyboardButton(text=f"✉️ Стиль сообщений: {'подробно' if user.msg_style != 'short' else 'коротко'}",
                                 callback_data=SetCB(action="style").pack()))
     kb.row(InlineKeyboardButton(text=f"✍️ Подпись: {user.signature or 'нет'}", callback_data=SetCB(action="sign").pack()))
     kb.row(InlineKeyboardButton(text="🖼 Фото в карточках: " + ("да" if user.show_photos else "нет"),
                                 callback_data=SetCB(action="photos").pack()))
-    kb.row(InlineKeyboardButton(text="📝 Мои шаблоны вопросов", callback_data=SetCB(action="tpl").pack()))
+    kb.row(InlineKeyboardButton(text="📝 Мои вопросы", callback_data=SetCB(action="tpl").pack()),
+           InlineKeyboardButton(text="🚷 Чёрный список", callback_data=SellerCB(a="list").pack()))
     if is_admin:
         kb.row(InlineKeyboardButton(text="🛠 Администрирование бота", callback_data=AdmCB(action="home").pack()))
     return kb.as_markup()

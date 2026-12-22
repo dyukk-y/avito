@@ -35,6 +35,8 @@ class Listing:
     params: dict[str, str] = field(default_factory=dict)
     is_full: bool = False          # данные со страницы объявления (а не из выдачи)
     site: str = "avito"            # avito | drom
+    seller_id: str = ""            # профиль продавца: «u:<хэш>» или «b:<магазин>»
+    closed: bool = False           # страница открылась, но объявление снято с публикации
     specs: str = ""                # «2.5 л, бензин, АКПП, 4WD, 85 тыс. км» — характеристики из карточки
 
     @property
@@ -160,6 +162,32 @@ def _attr(tag: Tag | None, name: str) -> str:
     return str(val or "")
 
 
+_SELLER_RE = re.compile(r"/user/([\w-]{6,})(?:/|$|\?)|/brands/([\w.-]{2,})(?:/|$|\?)")
+
+
+def seller_id_from(root: Tag | None) -> str:
+    """Профиль продавца из ссылок внутри блока: имя «Иван» есть у тысяч людей, а ссылка — уникальна."""
+    if root is None:
+        return ""
+    for a in root.find_all("a", href=True):
+        m = _SELLER_RE.search(str(a["href"]))
+        if m:
+            return (f"u:{m.group(1)}" if m.group(1) else f"b:{m.group(2)}")[:80]
+    return ""
+
+
+CLOSED_RE = re.compile(r"снят[оа]?\s+с\s+(?:публикации|продажи)|"
+                       r"объявление\s+(?:закрыто|удалено|в\s+архиве|находится\s+в\s+архиве|неактивно)|"
+                       r"автомобиль\s+продан|товар\s+(?:уже\s+)?продан", re.I)
+
+
+def text_without(soup: BeautifulSoup, block: Tag | None) -> str:
+    """Текст страницы без описания продавца: служебные надписи сайта не путаем с тем, что написал человек."""
+    text = soup.get_text(" ", strip=True)
+    own = block.get_text(" ", strip=True) if block is not None else ""
+    return text.replace(own, " ", 1) if own else text
+
+
 def _find_by_class_prefix(root: Tag, prefix: str, name: str | None = None) -> Tag | None:
     pattern = re.compile(rf"(^|[-_]){re.escape(prefix)}")
     return root.find(name, class_=lambda c: bool(c) and any(pattern.search(x) for x in (c.split() if isinstance(c, str) else c)))
@@ -265,6 +293,7 @@ def _parse_card(card: Tag) -> Listing | None:
         image_url=_best_image(card),
         seller=seller_text,
         seller_type="Компания" if company else "",
+        seller_id=seller_id_from(card),
         has_delivery="доставк" in badges or "авито доставка" in card_text,
     )
 
@@ -335,6 +364,14 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
     page_text = soup.get_text(" ", strip=True).lower()
     has_delivery = "авито доставк" in page_text or "доставка от" in page_text
 
+    seller_block = (soup.select_one('[data-marker="item-view/seller-info"]')
+                    or soup.select_one('[data-marker="seller-link/link"]') or seller_tag)
+    if seller_block is not None and seller_block.name == "a":
+        seller_block = seller_block.parent
+    # «снято с публикации» ищем вне описания: в тексте продавца эти слова ничего не значат
+    around = text_without(soup, desc_tag)
+    closed = bool(soup.select_one('[data-marker^="item-view/closed"]')) or bool(CLOSED_RE.search(around[:6000]))
+
     image = meta("og:image") or None
     if price is None:  # запасной вариант — JSON-LD
         for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
@@ -363,4 +400,6 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
         has_delivery=has_delivery,
         params=params,
         is_full=True,
+        seller_id=seller_id_from(seller_block) or (seller_id_from(seller_tag.parent) if seller_tag and seller_tag.parent else ""),
+        closed=closed,
     )

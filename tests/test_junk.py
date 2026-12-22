@@ -193,7 +193,7 @@ async def test_profile_screens_through_bot(env):  # noqa: F811
     fetcher.pages[url] = drom_page([drom_card("50000001", "Kia Rio, 2017", 900_000, ["1.6 л", "бензин"])])
     await send(cb_update("wz:save:"))
     search = (await repo.list_searches(1))[0]
-    assert search.url == url and json.loads(search.junk) == sorted(J.preset("drom", "base"))
+    assert search.url == url and json.loads(search.junk) == "base"      # уровень хранится именем: новые правила подключатся сами
 
     # экран фильтра в карточке отслеживания и «как в профиле»
     s.clear()

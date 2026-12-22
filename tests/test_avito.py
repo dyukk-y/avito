@@ -42,7 +42,7 @@ def test_category_and_name():
     assert detect_category(None, "Продаю iPhone 12") == "phones"
     assert detect_category("https://www.avito.ru/moskva/sobaki") == "animals"
     assert detect_category(None, "Что-то непонятное") == "general"
-    assert suggest_search_name("https://www.avito.ru/moskva?q=iphone+13&s=104") == "«iphone 13» · Москва"
+    assert suggest_search_name("https://www.avito.ru/moskva?q=iphone+13&s=104") == "iphone 13 · Москва"
     assert "Москва" in suggest_search_name("https://www.avito.ru/moskva/telefony/mobilnye_telefony-ASgBAgICAUSwwQ2OWg")
 
 
