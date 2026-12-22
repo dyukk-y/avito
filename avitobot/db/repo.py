@@ -10,10 +10,11 @@ from sqlalchemy import case, delete, func, select, update
 from ..analysis.junk import fingerprint
 from ..analysis.market import Sample
 from ..avito.parser import Listing, parse_age
-from .models import KV, BlockedSeller, Favorite, Hidden, Item, Pending, Search, Template, User
+from .models import KV, BlockedSeller, Favorite, Hidden, Item, MarketDay, Pending, PricePoint, Search, Template, User
 from .session import session
 
 GONE = "уже снято с публикации"
+RESTORED = "↩️ возвращено"          # пользователь вернул из отсева: фильтры это объявление больше не трогают
 
 
 def utcnow() -> datetime:
@@ -124,6 +125,8 @@ async def update_search(search_id: int, **fields) -> None:
     if fields.get("initialized") is False:       # ссылка изменилась: цены и «лучшее» прежней выдачи больше не считаем
         fields.setdefault("scope_at", utcnow())
     async with session() as s:
+        if fields.get("initialized") is False:   # …и график цен начинается заново
+            await s.execute(delete(MarketDay).where(MarketDay.search_id == search_id))
         await s.execute(update(Search).where(Search.id == search_id).values(**fields))
         await s.commit()
 
@@ -143,6 +146,7 @@ async def delete_search(search_id: int) -> None:
     async with session() as s:
         await s.execute(delete(Pending).where(Pending.item_pk.in_(select(Item.id).where(Item.search_id == search_id))))
         await s.execute(delete(Item).where(Item.search_id == search_id))
+        await s.execute(delete(MarketDay).where(MarketDay.search_id == search_id))
         await s.execute(delete(Search).where(Search.id == search_id))
         await s.commit()
 
@@ -331,24 +335,52 @@ async def market_samples(search_id: int, limit: int = 400) -> list[Sample]:
 async def cleanup_items(days: int) -> int:
     border = utcnow() - timedelta(days=days)
     async with session() as s:
-        old = select(Item.id).where(Item.last_seen < border)
-        await s.execute(delete(Pending).where(Pending.item_pk.in_(old)))
-        res = await s.execute(delete(Item).where(Item.last_seen < border))
+        stale = Item.last_seen < border, Item.item_id.not_in(select(Favorite.item_id))       # избранное не забываем
+        await s.execute(delete(Pending).where(Pending.item_pk.in_(select(Item.id).where(*stale))))
+        res = await s.execute(delete(Item).where(*stale))
+        await s.execute(delete(PricePoint).where(PricePoint.at < utcnow() - timedelta(days=180)))
         await s.commit()
         return res.rowcount or 0
 
 
 # --------------------------------------------------------------- избранное / скрытые
 
-async def add_favorite(user_id: int, item_id: str, title: str, url: str, price: int | None) -> bool:
+async def add_favorite(user_id: int, item_id: str, title: str, url: str, price: int | None,
+                       image_url: str | None = None, **fields) -> bool:
     async with session() as s:
         exists = await s.scalar(select(Favorite.id).where(Favorite.user_id == user_id, Favorite.item_id == item_id))
         if exists:
             return False
         s.add(Favorite(user_id=user_id, item_id=item_id, title=title[:255], url=url, price=price, first_price=price,
-                       checked_at=utcnow()))
+                       checked_at=utcnow(), image_url=image_url, **fields))
         await s.commit()
         return True
+
+
+async def get_favorite(user_id: int, fav_id: int) -> Favorite | None:
+    async with session() as s:
+        return await s.scalar(select(Favorite).where(Favorite.user_id == user_id, Favorite.id == fav_id))
+
+
+async def favorite_by_item(user_id: int, item_id: str) -> Favorite | None:
+    async with session() as s:
+        return await s.scalar(select(Favorite).where(Favorite.user_id == user_id, Favorite.item_id == item_id))
+
+
+async def favorites_among(user_id: int, item_ids: list[str]) -> dict[str, Favorite]:
+    if not item_ids:
+        return {}
+    async with session() as s:
+        return {f.item_id: f for f in await s.scalars(select(Favorite).where(Favorite.user_id == user_id,
+                                                                            Favorite.item_id.in_(item_ids)))}
+
+
+async def due_reminders(now: datetime, limit: int = 20) -> list[tuple[Favorite, User]]:
+    async with session() as s:
+        rows = await s.execute(select(Favorite, User).join(User, User.id == Favorite.user_id)
+                               .where(Favorite.remind_at.is_not(None), Favorite.remind_at <= now, User.is_allowed.is_(True),
+                                      User.is_blocked_bot.is_(False)).order_by(Favorite.remind_at).limit(limit))
+        return [(f, u) for f, u in rows.all()]
 
 
 async def remove_favorite(user_id: int, fav_id: int) -> None:
@@ -360,7 +392,7 @@ async def remove_favorite(user_id: int, fav_id: int) -> None:
 async def list_favorites(user_id: int) -> list[Favorite]:
     async with session() as s:
         return list(await s.scalars(select(Favorite).where(Favorite.user_id == user_id)
-                                    .order_by(Favorite.added_at.desc()).limit(50)))
+                                    .order_by(Favorite.added_at.desc(), Favorite.id.desc()).limit(100)))
 
 
 async def due_favorite(older_than: timedelta) -> tuple[Favorite, User] | None:
@@ -369,7 +401,8 @@ async def due_favorite(older_than: timedelta) -> tuple[Favorite, User] | None:
     async with session() as s:
         row = (await s.execute(
             select(Favorite, User).join(User, User.id == Favorite.user_id)
-            .where(Favorite.gone.is_not(True), (Favorite.checked_at.is_(None)) | (Favorite.checked_at <= border),
+            .where(Favorite.gone.is_not(True), Favorite.stage.not_in(("bought", "no")),
+                   (Favorite.checked_at.is_(None)) | (Favorite.checked_at <= border),
                    User.is_allowed.is_(True), User.is_blocked_bot.is_(False))
             .order_by(Favorite.checked_at.is_not(None), Favorite.checked_at).limit(1))).first()
         return (row[0], row[1]) if row else None
@@ -379,6 +412,51 @@ async def update_favorite(fav_id: int, **fields) -> None:
     async with session() as s:
         await s.execute(update(Favorite).where(Favorite.id == fav_id).values(**fields))
         await s.commit()
+
+
+# --------------------------------------------------------------- история цен
+
+async def add_price_point(item_id: str, price: int) -> None:
+    """Запоминает новую цену. Два отслеживания увидели одну и ту же перемену — точка всё равно одна."""
+    async with session() as s:
+        last = await s.scalar(select(PricePoint.price).where(PricePoint.item_id == item_id)
+                              .order_by(PricePoint.id.desc()).limit(1))
+        if last != price:
+            s.add(PricePoint(item_id=item_id, price=price, at=utcnow()))
+            await s.commit()
+
+
+async def price_history(item_id: str, since: datetime | None, first: int | None, now_price: int | None) -> list[tuple[datetime, int]]:
+    """Цена по времени: какой увидели впервые, все перемены и нынешняя."""
+    async with session() as s:
+        rows = (await s.execute(select(PricePoint.at, PricePoint.price).where(PricePoint.item_id == item_id)
+                                .order_by(PricePoint.id))).all()
+    out = [(since, first)] if since and first else []
+    out += [(at, p) for at, p in rows if not since or at >= since]
+    if now_price and (not out or out[-1][1] != now_price):
+        out.append((utcnow(), now_price))
+    return [x for i, x in enumerate(out) if i == 0 or x[1] != out[i - 1][1]]
+
+
+async def save_market_day(search_id: int, day: str, median: int, low: int, high: int, count: int) -> None:
+    async with session() as s:
+        await s.merge(MarketDay(search_id=search_id, day=day, median=median, low=low, high=high, count=count))
+        await s.commit()
+
+
+async def market_days(search_id: int, limit: int = 60) -> list[MarketDay]:
+    async with session() as s:
+        rows = list(await s.scalars(select(MarketDay).where(MarketDay.search_id == search_id)
+                                    .order_by(MarketDay.day.desc()).limit(limit)))
+        return rows[::-1]
+
+
+async def prices_since(search_id: int, since: datetime) -> list[int]:
+    """Цены нормальных объявлений, которые были в выдаче не раньше since."""
+    async with session() as s:
+        return [p for p in await s.scalars(
+            select(Item.price).where(Item.search_id == search_id, Item.price.is_not(None), Item.last_seen >= since,
+                                     Item.skip_reason.not_like("🧹%"), _in_scope(search_id))) if p]
 
 
 # --------------------------------------------------------------- продавцы, которых не показывать
@@ -412,6 +490,20 @@ async def hide_item(user_id: int, item_id: str) -> None:
         if not exists:
             s.add(Hidden(user_id=user_id, item_id=item_id))
             await s.commit()
+
+
+async def unhide_item(user_id: int, item_id: str) -> None:
+    async with session() as s:
+        await s.execute(delete(Hidden).where(Hidden.user_id == user_id, Hidden.item_id == item_id))
+        await s.commit()
+
+
+async def taste_mark(user_id: int) -> tuple[int, int]:
+    """Меняется, когда пользователь что-то скрыл или добавил продавца в чёрный список, — тогда ленту пора пересчитать."""
+    async with session() as s:
+        hidden = await s.scalar(select(func.count(Hidden.id)).where(Hidden.user_id == user_id))
+        sellers = await s.scalar(select(func.coalesce(func.sum(BlockedSeller.id), 0)).where(BlockedSeller.user_id == user_id))
+        return hidden or 0, sellers or 0
 
 
 async def hidden_ids(user_id: int, item_ids: list[str]) -> set[str]:
@@ -526,6 +618,24 @@ async def items_since(search_id: int, since: datetime, notified: bool = True) ->
                                                        Item.notified.is_(notified)).order_by(Item.id.desc())))
 
 
+async def recent_items(search_id: int, limit: int = 400) -> list[Item]:
+    """Объявления отслеживания для ленты: свежие — первыми."""
+    async with session() as s:
+        return list(await s.scalars(select(Item).where(Item.search_id == search_id, _in_scope(search_id))
+                                    .order_by(Item.first_seen.desc(), Item.id.desc()).limit(limit)))
+
+
+async def items_by_ids(user_id: int, item_ids: list[str]) -> dict[str, tuple[Item, Search]]:
+    """Объявления пользователя по номерам площадки; из нескольких отслеживаний — то, где данных больше."""
+    if not item_ids:
+        return {}
+    async with session() as s:
+        rows = await s.execute(select(Item, Search).join(Search, Search.id == Item.search_id)
+                               .where(Search.user_id == user_id, Item.item_id.in_(item_ids))
+                               .order_by(Item.is_full, Search.kind == "search", Item.last_seen))
+        return {i.item_id: (i, se) for i, se in rows.all()}
+
+
 async def users_for_digest(hour: int, today: str) -> list[User]:
     async with session() as s:
         return list(await s.scalars(select(User).where(User.digest_hour == hour, User.is_allowed.is_(True),
@@ -572,20 +682,20 @@ async def notified_elsewhere(user_id: int, item_ids: list[str], search_id: int) 
 
 async def skipped_items(search_id: int, limit: int = 20, offset: int = 0) -> list[Item]:
     async with session() as s:
-        return list(await s.scalars(select(Item).where(Item.search_id == search_id, Item.skip_reason != "")
+        return list(await s.scalars(select(Item).where(Item.search_id == search_id, Item.skip_reason.not_in(("", RESTORED)))
                                     .order_by(Item.first_seen.desc(), Item.id.desc()).offset(offset).limit(limit)))
 
 
 async def skipped_total(search_id: int) -> int:
     async with session() as s:
-        return await s.scalar(select(func.count(Item.id)).where(Item.search_id == search_id, Item.skip_reason != "")) or 0
+        return await s.scalar(select(func.count(Item.id)).where(Item.search_id == search_id, Item.skip_reason.not_in(("", RESTORED)))) or 0
 
 
 async def skipped_counts(search_id: int, days: int = 7) -> dict[str, int]:
     border = utcnow() - timedelta(days=days)
     async with session() as s:
         rows = await s.execute(select(Item.skip_reason, func.count(Item.id))
-                               .where(Item.search_id == search_id, Item.skip_reason != "", Item.first_seen >= border)
+                               .where(Item.search_id == search_id, Item.skip_reason.not_in(("", RESTORED)), Item.first_seen >= border)
                                .group_by(Item.skip_reason))
         return dict(sorted(((r, n) for r, n in rows.all()), key=lambda x: -x[1]))
 

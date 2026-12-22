@@ -24,4 +24,6 @@ RUN mkdir -p /app/data && chmod 777 /app/data \
     && python -c "import avitobot.app; print('import ok')"
 
 VOLUME ["/app/data"]
+# Приложение: сервер включается, если хостинг задал PORT или DOMAIN
+EXPOSE 3000
 CMD ["python", "main.py"]

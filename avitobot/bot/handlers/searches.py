@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-from datetime import timedelta
 from html import escape
 
 from aiogram import F, Router
@@ -9,10 +7,11 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ... import sites
+from ...actions import apply_price, can_exact, csv_name, draft_of, export_csv, merge_words, profile_junk, set_exact, set_running
 from ...analysis import junk as J
 from ...analysis.price import compute_stats
 from ...config import Settings
@@ -179,10 +178,7 @@ async def cb_list(cb: CallbackQuery, user: User) -> None:
 async def cb_all(cb: CallbackQuery, callback_data: SearchCB, user: User) -> None:
     run = callback_data.action == "runall"
     for s in await repo.list_searches(user.id):
-        fields: dict = {"is_active": run}
-        if run and not s.is_active:
-            fields.update(next_check_at=repo.utcnow(), error_streak=0)
-        await repo.update_search(s.id, **fields)
+        await set_running(s, run)
     await cb.answer("▶️ Все запущены" if run else "⏸ Все на паузе")
     await _show_list(cb.message, user, edit=True)
 
@@ -198,10 +194,7 @@ async def cb_toggle(cb: CallbackQuery, callback_data: SearchCB, user: User) -> N
     s = await _own(cb, user, callback_data.id)
     if not s:
         return
-    fields: dict = {"is_active": not s.is_active}
-    if not s.is_active:
-        fields.update(next_check_at=repo.utcnow(), error_streak=0)
-    await repo.update_search(s.id, **fields)
+    await set_running(s, not s.is_active)
     await _render(cb, s.id, "▶️ Запущено" if not s.is_active else "⏸ На паузе")
 
 
@@ -224,18 +217,15 @@ async def cb_params(cb: CallbackQuery, callback_data: SearchCB, user: User, stat
 
 @router.callback_query(SearchCB.filter(F.action == "dup"))
 async def cb_dup(cb: CallbackQuery, callback_data: SearchCB, user: User, state: FSMContext, rt: Runtime) -> None:
-    from .wizard import load_filters, profile_junk, start_wizard
+    from .wizard import start_wizard
     s = await _own(cb, user, callback_data.id)
     if not s:
         return
     if await repo.count_searches(user.id) >= rt.max_searches and not rt.is_admin(user.id):
         await cb.answer(f"Лимит: {rt.max_searches} отслеживаний", show_alert=True)
         return
-    d = W.from_json(s.spec) or {"site": s.site, "manual_url": s.url, "stop": []}
-    d.update(pmin=s.min_price, pmax=s.max_price, interval=s.interval, below=s.below_market, silent=s.silent,
-             car=W.from_json(s.car_filters), name=f"{s.name} (копия)"[:60], _seen_confirm=True)
-    load_filters(d, s)
-    profile_junk(d, user, rt)
+    d = {**draft_of(s), "name": f"{s.name} (копия)"[:60], "_seen_confirm": True}
+    profile_junk(d, user, rt.settings)
     d.pop("edit_id", None)
     await cb.answer("Копия: поменяйте что нужно и сохраните")
     await start_wizard(cb.message, state, rt, user, draft=d, step="confirm")
@@ -298,7 +288,18 @@ async def cb_stats(cb: CallbackQuery, callback_data: SearchCB, user: User) -> No
                 mark = f" ({diff:+d}% к медиане)" if diff is not None else ""
             lines.append(f"• <a href=\"{escape(it.url)}\">{escape(it.title[:55])}</a> — {money(it.price)}{mark}")
     lines.append(f"\n🔄 Проверок: {s.checks}, последняя {_ago(s.last_check_at)}")
-    await cb.message.answer("\n".join(lines), link_preview_options=NO_PREVIEW)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📄 Выгрузить таблицу", callback_data=SearchCB(action="csv", id=s.id))
+    await cb.message.answer("\n".join(lines), reply_markup=kb.as_markup(), link_preview_options=NO_PREVIEW)
+
+
+@router.callback_query(SearchCB.filter(F.action == "csv"))
+async def cb_csv(cb: CallbackQuery, callback_data: SearchCB, user: User, monitor: Monitor) -> None:
+    s = await _own(cb, user, callback_data.id)
+    if s:
+        await cb.answer("Готовлю таблицу…")
+        await cb.message.answer_document(BufferedInputFile(await export_csv(s, user, monitor), csv_name(s)), caption=f"📄 {escape(s.name)}")
+
 
 
 @router.callback_query(SearchCB.filter(F.action == "last"))
@@ -366,14 +367,12 @@ async def cb_exact(cb: CallbackQuery, callback_data: SearchCB, user: User, monit
     s = await _own(cb, user, callback_data.id)
     if not s:
         return
-    spec = search_spec(s)
-    if not spec.get("query"):
+    value = not search_spec(s).get("exact")
+    if not await set_exact(s, value):
         await cb.answer("Работает для отслеживаний с запросом, созданных в мастере", show_alert=True)
         return
-    spec["exact"] = not spec.get("exact")
-    await repo.update_search(s.id, spec=json.dumps(spec, ensure_ascii=False))
     await _render_filters(cb, s.id, user, monitor, settings,
-                          "📐 Другие версии (Pro, Max, Plus…) не пришлю" if spec["exact"] else "📐 Присылать все версии")
+                          "📐 Другие версии (Pro, Max, Plus…) не пришлю" if value else "📐 Присылать все версии")
 
 
 # --------------------------------------------------------------- 🎛 все фильтры на одном экране
@@ -383,8 +382,7 @@ async def filters_view(s: Search, user: User, monitor: Monitor, settings: Settin
     common = parse_words(site_prefs(user, s.site or "avito", settings)["stop"])
     junk = junk_label(s, user, settings)
     price = W.price_label(s.min_price, s.max_price)
-    spec = search_spec(s)
-    exact = bool(spec.get("exact")) if spec.get("query") and spec.get("cat") != "avtomobili" else None
+    exact = bool(search_spec(s).get("exact")) if can_exact(s) else None
     lines = [f"🎛 <b>Фильтры</b> · {escape(s.name)}\n",
              f"💰 Цена: <b>{price}</b>",
              f"🧹 Фильтр шлака: <b>{junk}</b>",
@@ -525,39 +523,6 @@ async def _finish_filters(message: Message, state: FSMContext, search_id: int, u
         await message.answer(text, reply_markup=kb, link_preview_options=NO_PREVIEW)
 
 
-def _merge_words(old: str | None, text: str, reset: bool) -> str:
-    """«+слово» дополняет список, обычный ввод заменяет его."""
-    if reset:
-        return ""
-    words = parse_words(text.lstrip("+"))
-    if text.startswith("+"):
-        words = [*parse_words(old), *words]
-    out = ""
-    for w in dict.fromkeys(words):              # обрезаем по границе слова, а не посередине
-        if len(out) + len(w) + 2 > 500:
-            break
-        out += (", " if out else "") + w
-    return out
-
-
-async def apply_price(s: Search, lo: int | None, hi: int | None) -> bool:
-    """Цена — и фильтр, и (для отслеживаний из мастера) параметр самой выдачи. True — выдача изменилась."""
-    fields: dict = {"min_price": lo, "max_price": hi}
-    spec = W.from_json(s.spec)
-    if spec:
-        renamed = W.auto_name({**spec, "pmin": s.min_price, "pmax": s.max_price}, s.name)
-        spec.pop("name", None)
-        spec.update(pmin=lo, pmax=hi)
-        if renamed:
-            fields["name"] = W.default_name(spec)
-        url = W.build_url(spec)
-        fields["spec"] = json.dumps(spec, ensure_ascii=False)
-        if url != s.url:
-            fields.update(url=url, initialized=False, next_check_at=repo.utcnow() + timedelta(minutes=2))
-    await repo.update_search(s.id, **fields)
-    return "url" in fields
-
-
 @router.message(StateFilter(EditSearch), F.text, ~F.text.in_(MENU_BUTTONS))
 async def edit_value(message: Message, state: FSMContext, user: User, monitor: Monitor, settings: Settings) -> None:
     data = await state.get_data()
@@ -580,10 +545,10 @@ async def edit_value(message: Message, state: FSMContext, user: User, monitor: M
         changed = await apply_price(s, lo, hi)
         await _finish_filters(message, state, s.id, user, monitor, settings, f"💰 Цена: {W.price_label(lo, hi)}", changed)
     elif current == EditSearch.words_in.state:
-        await repo.update_search(s.id, include_words=_merge_words(s.include_words, text, reset))
+        await repo.update_search(s.id, include_words=merge_words(s.include_words, text, reset))
         await _finish_filters(message, state, s.id, user, monitor, settings, "✅ Нужные слова сохранены")
     elif current == EditSearch.words_out.state:
-        await repo.update_search(s.id, exclude_words=_merge_words(s.exclude_words, text, reset))
+        await repo.update_search(s.id, exclude_words=merge_words(s.exclude_words, text, reset))
         await _finish_filters(message, state, s.id, user, monitor, settings, "🚫 Стоп-слова сохранены")
     elif current == EditSearch.rename.state:
         await repo.update_search(s.id, name=text[:60] or s.name)

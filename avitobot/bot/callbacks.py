@@ -5,7 +5,7 @@ from aiogram.filters.callback_data import CallbackData
 
 
 class ItemCB(CallbackData, prefix="it"):
-    action: str   # q — вопросы, fav, full — подробнее, hide — кнопка карточек прошлых версий
+    action: str   # q — вопросы, fav, full — подробнее, deal — как торговаться, hide — кнопка карточек прошлых версий
     pk: int
 
 
@@ -30,8 +30,21 @@ class SetCB(CallbackData, prefix="st"):
 
 
 class FavCB(CallbackData, prefix="fv"):
-    action: str   # del, clean
+    action: str   # clean; del — крестики на списках прошлых версий
     id: int
+
+
+class DealCB(CallbackData, prefix="dl"):
+    """Избранное как сделка: этап, цель по цене, заметка, напоминание."""
+    a: str        # list, open, stage, target, note, remind, rem, del
+    id: int = 0
+    v: str = ""
+
+
+class HomeCB(CallbackData, prefix="hm"):
+    """Главный экран."""
+    a: str        # show, idea, price, status, help
+    v: int = 0
 
 
 class AdminCB(CallbackData, prefix="ad"):

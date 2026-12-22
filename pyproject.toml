@@ -11,6 +11,7 @@ ignore = ["E741"]
 "avitobot/analysis/junk.py" = ["E501"]
 "avitobot/analysis/cars.py" = ["E501"]
 "tests/corpus.py" = ["E501"]
+"tools/demo_app.py" = ["E501"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

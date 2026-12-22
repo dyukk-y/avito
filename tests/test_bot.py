@@ -243,7 +243,12 @@ async def test_check_now_status_full_and_favorites(env):
     await send(msg_update("⭐ Избранное"))
     fav_msg = s.sent("SendMessage")[-1]
     assert "iPhone 13, 128 ГБ" in fav_msg["text"]
-    await send(cb_update(buttons(fav_msg)[0]["callback_data"]))
+    fav = (await repo.list_favorites(1))[0]
+    await send(cb_update(buttons(fav_msg)[0]["callback_data"]))              # номер → карточка сделки
+    assert "Присматриваюсь" in s.texts()[-1]
+    await send(cb_update(f"dl:stage:{fav.id}:wrote"))
+    assert (await repo.get_favorite(1, fav.id)).stage == "wrote" and "Этап: <b>✉️ Написал" in s.texts()[-1]
+    await send(cb_update(f"dl:del:{fav.id}:"))
     assert await repo.list_favorites(1) == []
 
     await send(cb_update(f"it:hide:{item.id}"))

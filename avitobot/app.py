@@ -19,17 +19,21 @@ from .config import Settings, settings
 from .db.session import close_db, init_db
 from .monitor.service import Monitor
 from .runtime import Runtime
+from .web.server import set_menu_button, start_web
 
 log = logging.getLogger("avitobot")
 
 COMMANDS = [
-    BotCommand(command="start", description="Меню и помощь"),
+    BotCommand(command="home", description="Главное: что нового и лучшее"),
     BotCommand(command="searches", description="Мои отслеживания"),
     BotCommand(command="new", description="Новое отслеживание"),
-    BotCommand(command="favorites", description="Избранное"),
+    BotCommand(command="price", description="Сколько стоит товар"),
+    BotCommand(command="favorites", description="Избранное и сделки"),
     BotCommand(command="digest", description="Сводка за сутки и лучшее"),
+    BotCommand(command="app", description="Приложение: лента и графики"),
     BotCommand(command="settings", description="Настройки"),
     BotCommand(command="status", description="Статус мониторинга"),
+    BotCommand(command="help", description="Помощь"),
     BotCommand(command="cancel", description="Отменить ввод"),
 ]
 
@@ -132,10 +136,14 @@ async def run(cfg: Settings = settings) -> None:
             pass
 
     monitor.start()
+    web_runner = await start_web(monitor, rt)
+    await set_menu_button(bot, cfg.app_url if web_runner else "")
     try:
         await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot, handle_signals=False)
     finally:
+        if web_runner:
+            await web_runner.cleanup()
         await monitor.stop()
         await fetcher.close()
         await bot.session.close()

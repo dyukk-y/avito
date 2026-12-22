@@ -46,10 +46,16 @@ def _word(w: str) -> str:
 
 
 @lru_cache(maxsize=1)
+def titles() -> frozenset[str]:
+    """Все города и области, которые бот знает по имени."""
+    return frozenset({t for t in av._CITIES.values() if t != "Вся Россия"} | {n for n, _ in dr.REGIONS}
+                     | {n for n, _ in av.POPULAR_CITIES} | set(dr.MORE_REGIONS))
+
+
+@lru_cache(maxsize=1)
 def _table() -> list[tuple[re.Pattern, str, bool]]:
-    titles = {t for t in av._CITIES.values() if t != "Вся Россия"} | {n for n, _ in dr.REGIONS} | {n for n, _ in av.POPULAR_CITIES}
     rows: list[tuple[int, re.Pattern, str, bool]] = []
-    for t in titles | set(ALIASES):
+    for t in titles() | set(ALIASES):
         variants = []
         if "обл" not in t and t != "Вся Россия":
             low = t.lower().replace("ё", "е")

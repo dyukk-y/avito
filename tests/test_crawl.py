@@ -144,11 +144,12 @@ TEXT_SAMPLES = {
     "EditSearch:rename": ["Новое <имя> & ко"], "SettingsForm:signature": ["Яков <3"],
     "SettingsForm:template": ["Ок", "Можно сегодня вечером посмотреть?"], "ProfileForm:city": ["Атлантида", "Казань"],
     "ProfileForm:stop": ["витрина, <реплика>"], "AdminForm:proxies": ["мусор", "1.2.3.4:8000:user:pass"],
-    "AdminForm:broadcast": ["Привет всем <b>!"],
+    "AdminForm:broadcast": ["Привет всем <b>!"], "PriceForm:query": ["https://www.avito.ru/x", "iphone <13>"],
+    "DealForm:note": ["Иван <8-900> & в 19:00"], "DealForm:target": ["ерунда", "9 млн", "20к"],
 }
 
 # опасные кнопки — в самый конец очереди, чтобы не обрубить обход раньше времени
-LATE = ("delok", "pxclr", ":ua:", ":uban:", ":uadm:", "wz:cancel", "invoff", "tpldel", "fv:del", "ad:ban")
+LATE = ("delok", "pxclr", ":ua:", ":uban:", ":uadm:", "wz:cancel", "invoff", "tpldel", "dl:del", "ad:ban")
 
 
 @pytest.fixture
@@ -225,7 +226,8 @@ async def test_crawl_every_button(db, bot, fake_session, crawl_cfg, caplog, site
     common = ["/start", "/help", "/new", "/searches", "/favorites", "/digest", "/cancel", "💬 Разобрать объявление"]
     entries = {
         "avito": common + ["/settings", "/status", "/admin", "/users", "/allow 77", "/deny 77", "/allow abc", "⭐ Избранное",
-                           "📊 Статус", "❓ Помощь", "просто <текст> & без ссылки", "как дела?",
+                           "📊 Статус", "❓ Помощь", "🏠 Главное", "/home", "/app", "/price iphone 13", "💹 Сколько стоит?",
+                           "просто <текст> & без ссылки", "как дела?",
                            "https://www.avito.ru/moskva/telefony?q=iphone+13",
                            "https://www.avito.ru/moskva/telefony/iphone_13_4012345678", "https://example.com/не-авито",
                            "/new iphone 13 pro до 50к в казани"],
@@ -261,7 +263,7 @@ async def test_crawl_every_button(db, bot, fake_session, crawl_cfg, caplog, site
         await feed(cb_update(data), data)
 
     # второй проход: экраны, которые появляются только после действий (избранное, новые карточки)
-    for text in ("/favorites", "/searches", "/digest", *(("/settings", "/status", "/admin") if site == "avito" else ())):
+    for text in ("/home", "/favorites", "/searches", "/digest", *(("/settings", "/status", "/admin") if site == "avito" else ())):
         await feed(msg_update(text), text)
     await feed(cb_update("sl:list:0"), "sl:list")
     while (queue or late) and pressed < 3000:

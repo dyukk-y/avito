@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
 from html import escape
 
 from aiogram import F, Router
@@ -20,6 +19,17 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ... import geo, sites
 from ... import prefs as P
+from ...actions import (
+    LimitError,
+    apply_profile,
+    create_searches,
+    draft_from_text,
+    effective_rules,
+    first_check,
+    load_filters,
+    profile_junk,
+    update_from_draft,
+)
 from ...analysis import junk as J
 from ...analysis.cars import DRIVE, FUEL, GEARBOX
 from ...analysis.price import compute_stats
@@ -227,33 +237,6 @@ def junk_draft_label(d: dict) -> str:
     return J.LEVEL_TITLES.get(lvl, lvl)
 
 
-def profile_junk(d: dict, user: User, rt: Runtime) -> None:
-    site = d.get("site") or "avito"
-    rules = set(P.site_prefs(user, site, rt.settings)["junk"])
-    d["_junk_profile"] = J.LEVEL_TITLES[J.level_of(site, rules)]
-    d["_junk_rules"] = sorted(rules)
-
-
-def effective_rules(d: dict) -> set[str]:
-    """Какие правила шлака будут работать у этого отслеживания."""
-    lvl = d.get("junk") or ""
-    if lvl in J.LEVELS:
-        return J.preset(d.get("site") or "avito", lvl)
-    return set((d.get("junk_rules") if lvl == "custom" else d.get("_junk_rules")) or [])
-
-
-def apply_profile(d: dict, user: User, rt: Runtime, site: str) -> dict:
-    """Черновик с личными настройками площадки: интервал, звук, город — если пользователь не указал свои."""
-    p = P.site_prefs(user, site, rt.settings)
-    out = {**W.new_draft(max(int(p["interval"]), rt.min_interval)), "silent": bool(p["silent"]), **d, "site": site}
-    key = "region" if site == "drom" else "city"
-    if key not in out and p["city"] is not None:
-        out[key] = (int(p["city"]) or None) if site == "drom" else p["city"]
-        out["_city_from_profile"] = True
-    profile_junk(out, user, rt)
-    return out
-
-
 async def _show(target: Message | CallbackQuery, state: FSMContext, rt: Runtime, step: str | None = None) -> None:
     data = await state.get_data()
     d = data.get("draft", {})
@@ -296,14 +279,9 @@ async def cmd_new(message: Message, state: FSMContext, rt: Runtime, user: User, 
 
 async def start_quick(message: Message, state: FSMContext, rt: Runtime, user: User, text: str, force: bool = True) -> bool:
     """⚡ Отслеживание одной фразой → сразу экран проверки. force=False — только если фраза точно про покупку."""
-    d = quick.parse(text)
+    d = draft_from_text(text, user, rt)
     if d is None or not (force or set(d["_signals"]) - {"site"}):
         return False
-    d = apply_profile(d, user, rt, d["site"])
-    if d["site"] == "drom":
-        d.setdefault("region", None)
-    else:
-        d.setdefault("city", av.ALL_RUSSIA)
     d["_seen_confirm"] = True
     await start_wizard(message, state, rt, user, draft=d, step="confirm")
     return True
@@ -320,24 +298,9 @@ async def edit_search_wizard(message: Message, state: FSMContext, rt: Runtime, u
     if not W.auto_name(d, search.name):          # своё название не трогаем, а «… до 50 тыс» обновится вместе с ценой
         d["name"] = search.name
     load_filters(d, search)
-    profile_junk(d, user, rt)
+    profile_junk(d, user, rt.settings)
     d["car"] = W.from_json(search.car_filters)
     await start_wizard(message, state, rt, user, draft=d, step="confirm")
-
-
-def load_filters(d: dict, search: Search) -> None:
-    """Фильтры отслеживания → черновик: слова, правила шлака, порог оценки. Без этого «Сохранить» стёрло бы их."""
-    d["stop"] = [k for k in d.get("stop", []) if k in W.STOP_PRESETS]
-    d["own_stop"] = W.split_exclude(search.exclude_words or "", d["stop"])
-    d["include"] = search.include_words or ""
-    d["min_score"] = search.min_score or 0
-    own = P.own_rules(search)
-    d.pop("junk", None)
-    d.pop("junk_rules", None)
-    if own is not None:
-        d["junk"] = J.level_of(search.site or "avito", own)
-        if d["junk"] == "custom":
-            d["junk_rules"] = sorted(own)
 
 
 # ------------------------------------------------------------------ кнопки
@@ -424,7 +387,7 @@ async def cb_wizard(cb: CallbackQuery, callback_data: WZ, state: FSMContext, rt:
         d = quick.to_drom(d) if d.get("site") == "avito" else quick.to_avito(d)
         d.pop("name", None)
         W.drop_fallback(d)
-        profile_junk(d, user, rt)
+        profile_junk(d, user, rt.settings)
         goto = "confirm"
     elif a == "below":
         steps_ = [0, 10, 20, 30]
@@ -591,30 +554,9 @@ def _apply_query(d: dict, text: str) -> str:
 
 # ------------------------------------------------------------------ сохранение
 
-def _soon():
-    """Первую проверку запускаем сами; планировщик подхватит, только если бот в этот момент перезапустят."""
-    return repo.utcnow() + timedelta(minutes=2)
-
-
-def _fields(d: dict) -> dict:
-    site = d.get("site") or "avito"
-    lvl = d.get("junk") or ""
-    junk = ""
-    if lvl in J.LEVELS:
-        junk = P.dump_rules(J.preset(site, lvl), site)
-    elif lvl == "custom":
-        junk = P.dump_rules(set(d.get("junk_rules") or []), site)
-    car = W.car_filters(d)
-    return dict(url=W.build_url(d), name=W.default_name(d), spec="" if d.get("manual_url") else W.to_json(d),
-                min_price=d.get("pmin"), max_price=d.get("pmax"), include_words=(d.get("include") or "")[:500],
-                exclude_words=W.exclude_words(d), below_market=d.get("below", 0), min_score=d.get("min_score", 0),
-                silent=bool(d.get("silent")), car_filters=W.to_json(car) if car else "", junk=junk)
-
-
 async def _save(message: Message, state: FSMContext, d: dict, user: User, rt: Runtime, monitor: Monitor) -> None:
     from .searches import search_card_message
 
-    fields = _fields(d)
     edit_id = d.get("edit_id")
     await state.clear()
 
@@ -623,10 +565,7 @@ async def _save(message: Message, state: FSMContext, d: dict, user: User, rt: Ru
         if not old:
             await message.edit_text("Отслеживание не найдено — возможно, его удалили.")
             return
-        changed_url = old.url != fields["url"]
-        if changed_url:
-            fields.update(initialized=False, is_active=True, error_streak=0, last_error="", next_check_at=_soon())
-        await repo.update_search(edit_id, interval=d.get("interval", old.interval), **fields)
+        changed_url = await update_from_draft(old, d)
         await message.edit_text("💾 Сохранено." + (" Выдача изменилась — запоминаю её заново, без лишних уведомлений…"
                                                    if changed_url else ""))
         if changed_url:
@@ -635,40 +574,23 @@ async def _save(message: Message, state: FSMContext, d: dict, user: User, rt: Ru
             await search_card_message(message, await repo.get_search(edit_id))
         return
 
-    drafts = [d]
-    if d.get("_both") and quick.is_car_draft(d):
-        twin = quick.to_drom(d) if d.get("site") == "avito" else quick.to_avito(d)
-        twin.pop("name", None)
-        drafts.append(twin)
-    if await repo.count_searches(user.id) + len(drafts) > rt.max_searches and not rt.is_admin(user.id):
+    try:
+        created = await create_searches(user, d, rt)
+    except LimitError:
         await message.edit_text(f"Не хватает места: лимит {rt.max_searches} отслеживаний. Удалите ненужное и создайте снова.")
         return
-    names = []
-    created = []
-    for draft in drafts:
-        f = _fields(draft)
-        search = await repo.create_search(user.id, f.pop("name"), f.pop("url"), draft.get("interval", 300),
-                                          site=draft.get("site", "avito"), next_check_at=_soon(), **f)
-        names.append(f"«{escape(search.name)}»")
-        created.append((search.id, draft))
+    names = [f"«{escape(search.name)}»" for search, _ in created]
     await message.edit_text(f"✅ {'Созданы отслеживания' if len(names) > 1 else 'Отслеживание'} {' и '.join(names)}"
                             + ("" if len(names) > 1 else " создано") + ".\n⏳ Проверяю выдачу…")
-    for sid, draft in created:
-        await _launch(message, sid, draft, user, rt, monitor)
+    for search, draft in created:
+        await _launch(message, search.id, draft, user, rt, monitor)
 
 
 async def _launch(message: Message, search_id: int, d: dict, user: User, rt: Runtime, monitor: Monitor) -> None:
     """Первая проверка сразу после сохранения — и понятный рассказ, что получилось."""
     from .searches import search_card_message
 
-    res = await monitor.check_now(search_id, quiet=True, wait=90)
-    # Дром: если такой модели нет в адресах, ищем по марке и фильтруем по названию
-    if not res.ok and d.get("site") == "drom" and d.get("model") and "404" in res.error:
-        d2 = W.add_fallback(d)
-        await repo.update_search(search_id, url=W.build_url(d2), is_active=True, error_streak=0, last_error="",
-                                 include_words=d2["include"][:500], spec=W.to_json(d2))
-        res = await monitor.check_now(search_id, quiet=True, wait=90)
-
+    res = await first_check(search_id, d, monitor)
     search = await repo.get_search(search_id)
     if search is None:
         return

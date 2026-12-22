@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from html import escape, unescape
 
-from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ..analysis.market import Market
@@ -13,7 +13,7 @@ from ..analysis.score import Score
 from ..analysis.text import Analysis, missing_info
 from ..avito.parser import Listing
 from ..avito.urls import CATEGORY_NAMES
-from .callbacks import FB, QCB, ItemCB
+from .callbacks import FB, QCB, FavCB, ItemCB
 
 COPY_LIMIT = 256  # ограничение Telegram для кнопки «скопировать»
 
@@ -115,7 +115,7 @@ def _cut(text: str, n: int) -> str:
     return text if len(text) <= n else text[:n].rsplit(" ", 1)[0] + "…"
 
 
-def card_keyboard(pk: int, url: str, in_favorites: bool = False, full: bool = False) -> InlineKeyboardMarkup:
+def card_keyboard(pk: int, url: str, in_favorites: bool = False, full: bool = False, app_url: str = "") -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="🔗 Открыть на Дроме" if "drom.ru" in url else "🔗 Открыть на Авито", url=url),
            InlineKeyboardButton(text="💬 Вопросы продавцу", callback_data=ItemCB(action="q", pk=pk).pack()))
@@ -124,7 +124,11 @@ def card_keyboard(pk: int, url: str, in_favorites: bool = False, full: bool = Fa
            InlineKeyboardButton(text="👎 Не то", callback_data=FB(a="menu", pk=pk).pack())]
     if not full:
         row.append(InlineKeyboardButton(text="🔍 Подробнее", callback_data=ItemCB(action="full", pk=pk).pack()))
+    else:
+        row.append(InlineKeyboardButton(text="🤝 Торг", callback_data=ItemCB(action="deal", pk=pk).pack()))
     kb.row(*row)
+    if app_url:
+        kb.row(InlineKeyboardButton(text="📱 Открыть в приложении", web_app=WebAppInfo(url=f"{app_url}?item={pk}")))
     return kb.as_markup()
 
 
@@ -162,8 +166,10 @@ def words_keyboard(pk: int, words: list[str]) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def favorite_keyboard(url: str) -> InlineKeyboardMarkup:
+def favorite_keyboard(url: str, fav_id: int | None = None) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    if fav_id is not None:
+        kb.row(InlineKeyboardButton(text="⭐ Открыть сделку", callback_data=FavCB(action="open", id=fav_id).pack()))
     kb.row(InlineKeyboardButton(text="🔗 Открыть на Дроме" if "drom.ru" in url else "🔗 Открыть на Авито", url=url))
     return kb.as_markup()
 

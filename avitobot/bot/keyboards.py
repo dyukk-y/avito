@@ -11,11 +11,13 @@ BTN_NEW = "➕ Новое отслеживание"
 BTN_FAV = "⭐ Избранное"
 BTN_LINK = "💬 Разобрать объявление"
 BTN_SETTINGS = "⚙️ Настройки"
-BTN_STATUS = "📊 Статус"
+BTN_HOME = "🏠 Главное"
+BTN_PRICE = "💹 Сколько стоит?"
+BTN_STATUS = "📊 Статус"            # этих двух кнопок в меню больше нет, но у кого-то открыта клавиатура прошлой версии
 BTN_HELP = "❓ Помощь"
 BTN_CANCEL = "✖️ Отмена"
 
-MENU_BUTTONS = {BTN_SEARCHES, BTN_NEW, BTN_FAV, BTN_LINK, BTN_SETTINGS, BTN_STATUS, BTN_HELP, BTN_CANCEL}
+MENU_BUTTONS = {BTN_SEARCHES, BTN_NEW, BTN_FAV, BTN_LINK, BTN_SETTINGS, BTN_HOME, BTN_PRICE, BTN_STATUS, BTN_HELP, BTN_CANCEL}
 
 INTERVALS = [120, 180, 300, 600, 900, 1800, 3600]
 QUIET_PRESETS = [(None, None), (23, 8), (0, 9), (22, 7), (1, 7)]
@@ -27,9 +29,9 @@ DIGEST_HOURS = [None, 9, 12, 18, 21]
 def main_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text=BTN_SEARCHES), KeyboardButton(text=BTN_NEW)],
-            [KeyboardButton(text=BTN_LINK), KeyboardButton(text=BTN_FAV)],
-            [KeyboardButton(text=BTN_SETTINGS), KeyboardButton(text=BTN_STATUS), KeyboardButton(text=BTN_HELP)],
+            [KeyboardButton(text=BTN_NEW), KeyboardButton(text=BTN_SEARCHES)],
+            [KeyboardButton(text=BTN_PRICE), KeyboardButton(text=BTN_LINK)],
+            [KeyboardButton(text=BTN_HOME), KeyboardButton(text=BTN_FAV), KeyboardButton(text=BTN_SETTINGS)],
         ],
         resize_keyboard=True, is_persistent=True, input_field_placeholder="iphone 13 до 50к москва",
     )

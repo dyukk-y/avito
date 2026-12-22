@@ -1,6 +1,7 @@
 """Настройки бота из переменных окружения (или файла .env)."""
 from __future__ import annotations
 
+import re
 from functools import cached_property
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -41,6 +42,11 @@ class Settings(BaseSettings):
     CHROMIUM_PATH: str = ""
     BROWSER_HEADLESS: bool = True
 
+    # Веб-адрес бота — на нём открывается приложение. BotHost передаёт DOMAIN и PORT сам, если включён домен.
+    DOMAIN: str = ""
+    WEBAPP_URL: str = ""
+    PORT: str = ""
+
     DATA_DIR: str = "data"
     DATABASE_URL: str = ""
     TIMEZONE: str = "Europe/Moscow"
@@ -69,6 +75,20 @@ class Settings(BaseSettings):
     def proxies(self) -> list[str]:
         from .runtime import parse_proxy_lines  # те же форматы, что и в боте
         return parse_proxy_lines(self.PROXIES)[0]
+
+    @cached_property
+    def app_url(self) -> str:
+        """Адрес приложения; пусто — приложение выключено. Telegram открывает только https с обычным доменом."""
+        raw = (self.WEBAPP_URL or self.DOMAIN).strip().rstrip("/")
+        url = raw if "://" in raw else f"https://{raw}"
+        return f"{url}/" if re.fullmatch(r"https://(?:[a-z0-9-]+\.)+[a-z0-9-]{2,}(?::\d+)?(?:/[\w./-]*)?", url, re.I) else ""
+
+    @cached_property
+    def port(self) -> int:
+        """Порт веб-сервера; 0 — сервер не нужен."""
+        if self.PORT.strip().isdigit() and 0 < int(self.PORT) < 65536:
+            return int(self.PORT)
+        return 3000 if self.app_url else 0
 
     @cached_property
     def tz(self) -> ZoneInfo:

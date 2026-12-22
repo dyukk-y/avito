@@ -127,6 +127,34 @@ class Favorite(Base):
     first_price: Mapped[int | None] = mapped_column(BigInteger)            # цена, когда добавили
     checked_at: Mapped[datetime | None] = mapped_column(DateTime)          # когда бот последний раз открывал объявление
     gone: Mapped[bool] = mapped_column(Boolean, default=False)             # снято с публикации
+    # Ведение сделки: этап, заметка, желаемая цена, напоминание
+    stage: Mapped[str] = mapped_column(String(8), default="watch")         # ключ из avitobot/deals.py
+    note: Mapped[str] = mapped_column(Text, default="")
+    target_price: Mapped[int | None] = mapped_column(BigInteger)
+    remind_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    image_url: Mapped[str | None] = mapped_column(Text)
+
+
+class PricePoint(Base):
+    """Изменение цены объявления. Первая цена и дата — в самом объявлении, здесь только перемены."""
+    __tablename__ = "price_points"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    item_id: Mapped[str] = mapped_column(String(20), index=True)
+    price: Mapped[int] = mapped_column(BigInteger)
+    at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class MarketDay(Base):
+    """Цены выдачи за день — для графика «куда идёт рынок»."""
+    __tablename__ = "market_days"
+
+    search_id: Mapped[int] = mapped_column(ForeignKey("searches.id", ondelete="CASCADE"), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)          # ГГГГ-ММ-ДД, местная дата
+    median: Mapped[int] = mapped_column(BigInteger)
+    low: Mapped[int] = mapped_column(BigInteger)
+    high: Mapped[int] = mapped_column(BigInteger)
+    count: Mapped[int] = mapped_column(Integer)
 
 
 class BlockedSeller(Base):

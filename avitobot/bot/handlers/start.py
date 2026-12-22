@@ -42,9 +42,14 @@ HELP = """👋 <b>Авито + Дром монитор</b> — следит за
 <b>Когда нашли своё</b>
 💬 <b>Вопросы продавцу</b>: «Актуально?», «Можно посмотреть?», «Какое состояние?» — бот предложит то, чего нет в тексте.
 Работает и по ссылке на любое объявление.
+🤝 <b>Торг</b>: с какой цены начать и чем её объяснить.
+⭐ <b>Избранное</b>: этап сделки, заметка, напоминание и 🎯 цена, которую ждёте.
+💹 <b>Сколько стоит?</b> — цены на любой товар прямо сейчас, без отслеживания.
 
-<b>Команды</b>: /new, /searches, /favorites, /digest, /settings, /status, /cancel
+<b>Команды</b>: /home, /new, /price, /searches, /favorites, /digest, /app, /settings, /status, /cancel
 <i>До {max_searches} отслеживаний на человека.</i>"""
+
+WELCOME = "👋 <b>Авито + Дром монитор</b> — слежу за объявлениями и помогаю купить выгодно."
 
 OWNER_HELLO = """👑 <b>Вы — владелец бота.</b>
 Бот закрыт: посторонние его не видят, а их заявки приходят вам с кнопками «✅ Пустить» / «🚫 Отклонить».
@@ -61,13 +66,18 @@ def help_text(rt) -> str:
 @router.message(CommandStart())
 @router.message(Command("help"))
 @router.message(F.text == BTN_HELP)
-async def cmd_start(message: Message, state: FSMContext, rt, just_owner: bool = False, invited: bool = False) -> None:
+async def cmd_start(message: Message, state: FSMContext, rt, user: User, monitor: Monitor, just_owner: bool = False,
+                    invited: bool = False) -> None:
+    from .home import show_home
     await state.clear()
-    await message.answer(help_text(rt), reply_markup=main_menu())
+    if not (message.text or "").startswith("/start"):
+        await message.answer(help_text(rt), reply_markup=main_menu())
+        return
+    await message.answer(WELCOME, reply_markup=main_menu())
     if just_owner:
         await message.answer(OWNER_HELLO)
     elif invited:
-        await message.answer("🎉 Приглашение принято — доступ открыт. Начните с «➕ Новое отслеживание».")
+        await message.answer("🎉 Приглашение принято — доступ открыт.")
         who = escape(message.from_user.full_name) + (f" (@{escape(message.from_user.username)})"
                                                      if message.from_user.username else "")
         for admin in rt.admins:
@@ -75,6 +85,7 @@ async def cmd_start(message: Message, state: FSMContext, rt, just_owner: bool = 
                 await message.bot.send_message(admin, f"🎟 По приглашению зашёл: {who}, ID <code>{message.from_user.id}</code>")
             except Exception:
                 pass
+    await show_home(message, user, rt, monitor)
 
 
 @router.message(Command("cancel"))
@@ -98,6 +109,10 @@ def _ago(dt: datetime | None) -> str:
 @router.message(Command("status"))
 @router.message(F.text == BTN_STATUS)
 async def cmd_status(message: Message, user: User, monitor: Monitor, is_admin: bool) -> None:
+    await message.answer(await status_text(user, monitor, is_admin))
+
+
+async def status_text(user: User, monitor: Monitor, is_admin: bool) -> str:
     stats = await repo.search_stats(user.id)
     searches = await repo.list_searches(user.id)
     lines = ["📊 <b>Статус</b>\n",
@@ -126,4 +141,4 @@ async def cmd_status(message: Message, user: User, monitor: Monitor, is_admin: b
         lines.extend("   " + escape(x) for x in summary)
         if f.last_error:
             lines.append(f"Последняя ошибка: {escape(f.last_error[:200])}")
-    await message.answer(fit(lines, more="…"))
+    return fit(lines, more="…")

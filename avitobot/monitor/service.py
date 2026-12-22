@@ -28,7 +28,9 @@ from ..bot.cards import card_keyboard, card_text, favorite_keyboard, fit, money
 from ..config import Settings
 from ..db import repo
 from ..db.models import Favorite, Item, Pending, Search, User
+from ..deals import ACTIVE, stage_label
 from ..prefs import dump_rules, search_query, search_rules
+from ..shelf import Shelf
 from .judge import JUNK_MARK, NO_WORDS, PRICE_REASONS, Judge, Verdict, merge_full
 
 log = logging.getLogger(__name__)
@@ -83,6 +85,7 @@ class Monitor:
         self._fav_task: asyncio.Task | None = None
         self._minute_task: asyncio.Task | None = None
         self._tg_down_until: datetime | None = None
+        self.shelf = Shelf(settings)
 
     # ------------------------------------------------------------ жизненный цикл
 
@@ -144,7 +147,7 @@ class Monitor:
 
     async def _minute_jobs(self) -> None:
         """Раз в минуту: отложенные уведомления, сводка дня, избранное. Сбой одного не мешает остальным."""
-        for job in (self.flush_pending, self.send_digests):
+        for job in (self.send_reminders, self.flush_pending, self.send_digests):
             try:
                 await job()
             except Exception:
@@ -192,6 +195,12 @@ class Monitor:
     # ------------------------------------------------------------ проверка одного поиска
 
     async def check(self, search: Search, manual: bool = False, quiet: bool = False) -> CheckResult:
+        try:
+            return await self._check(search, manual, quiet)
+        finally:
+            self.shelf.forget(search.id)         # ленту в приложении могли собрать посреди проверки — без последних новинок
+
+    async def _check(self, search: Search, manual: bool, quiet: bool) -> CheckResult:
         now = repo.utcnow()
         site = search.site or "avito"
         try:
@@ -286,6 +295,7 @@ class Monitor:
         junk = sum(n for r, n in result.skipped.items() if r.startswith(JUNK_MARK))
         await repo.finish_check(search.id, url, found=sent_or_queued, junk=junk,
                                 **self._ok_fields(search, now, len(listings), 0, warning))
+        await self._remember_market(search.id)
         if sent_or_queued or result.price_drops:
             log.info("Поиск %s «%s»: новых %d, отправлено %d, снижений цены %d, проверено целиком %d, отсеяно %s",
                      search.id, search.name, sent_or_queued, result.sent, result.price_drops, result.deep, result.skipped)
@@ -326,6 +336,7 @@ class Monitor:
         await repo.touch_items(search.id, list(known))       # уже знакомые по прежней ссылке — тоже часть новой выдачи
         await repo.finish_check(search.id, search.url, junk=len(junk), initialized=True,
                                 **self._ok_fields(search, now, len(listings), 0, warning))
+        await self._remember_market(search.id)
         if not quiet:
             stats = compute_stats([l.price for l, _ in good if l.price])
             text = (f"✅ <b>{_esc(search.name)}</b>: запомнил {len(listings)} объявлений в выдаче"
@@ -341,6 +352,14 @@ class Monitor:
                 text += f"\n\n{note}"
             await self._send_text(search.user_id, text)
         return result
+
+    async def _remember_market(self, search_id: int) -> None:
+        """Цены сегодняшней выдачи — точка на графике «куда идёт рынок»."""
+        now = self.now_local()
+        midnight = repo.utcnow() - timedelta(hours=now.hour, minutes=now.minute, seconds=now.second)
+        stats = compute_stats(await repo.prices_since(search_id, midnight), 5)
+        if stats and await repo.get_search(search_id) is not None:
+            await repo.save_market_day(search_id, now.date().isoformat(), stats.median, stats.low, stats.high, stats.count)
 
     async def _more_pages(self, search: Search, listings: list[Listing], known: dict[str, Item]) -> list[Listing]:
         """Бот был выключен или объявлений очень много: первая страница новая целиком — значит, есть пропущенные."""
@@ -414,9 +433,16 @@ class Monitor:
         """Считаем от последней цены, о которой знает пользователь: пять раз по −2% — это тоже −10%."""
         drop_min = int(judge.prefs["drop"]) / 100
         s = judge.search
-        for l in listings:
-            old = known.get(l.item_id)
-            if not old or l.price is None or l.price == old.price:
+        changed = [l for l in listings if (old := known.get(l.item_id)) and l.price is not None and l.price != old.price]
+        favs = await repo.favorites_among(judge.user.id, [l.item_id for l in changed])
+        for l in changed:
+            old = known[l.item_id]
+            await repo.add_price_point(l.item_id, l.price)
+            fav = favs.get(l.item_id)
+            if fav and fav.stage in ACTIVE and fav.price and l.price < fav.price and not in_quiet_now:
+                await self._favorite_drop(judge.user, fav, l.price)      # ⭐ важнее обычного «подешевело» — и второй раз не пишем
+                await repo.update_item(old.id, price=l.price, base_price=l.price, last_seen=repo.utcnow())
+                result.price_drops += 1
                 continue
             base = old.base_price or old.price
             # раньше не подходило только по цене, а теперь подходит — для пользователя это новое объявление
@@ -529,7 +555,7 @@ class Monitor:
                         mute: bool | None = None, score: Score | None = None) -> bool:
         from ..analysis.text import analyze
         a = analyze(listing, search.url or listing.url, market.stats.median if market and market.similar else None)
-        kb = card_keyboard(item.id, listing.url)
+        kb = card_keyboard(item.id, listing.url, app_url=self.settings.app_url)
         silent = bool(search.silent) if mute is None else mute
         texts = dict(search_name=search.name, market=market, kind=kind, old_price=old_price, score=score)
         if user.show_photos and listing.image_url:
@@ -739,16 +765,36 @@ class Monitor:
             await repo.update_favorite(fav.id, checked_at=now, gone=True)
             return True
         price = full.price if full else None
+        if price and price != fav.price:
+            await repo.add_price_point(fav.item_id, price)
         if price and fav.price and price < fav.price:
-            total = ""
-            if fav.first_price and fav.first_price > fav.price:
-                total = f"\nС момента добавления: −{round((fav.first_price - price) / fav.first_price * 100)}%"
-            drop = round((fav.price - price) / fav.price * 100)
-            await self._send_text(user.id, f"⭐📉 <b>Избранное подешевело</b> на {drop}%\n{self._fav_line(fav)}\n"
-                                           f"<s>{money(fav.price)}</s> → <b>{money(price)}</b>{total}",
-                                  favorite_keyboard(fav.url))
+            await self._favorite_drop(user, fav, price)
         await repo.update_favorite(fav.id, checked_at=now, price=price or fav.price)
         return True
+
+    async def _favorite_drop(self, user: User, fav: Favorite, price: int) -> None:
+        """⭐ Избранное подешевело — и, может быть, дошло до цены, которую ждали."""
+        total = ""
+        if fav.first_price and fav.price and fav.first_price > fav.price:
+            total = f"\nС момента добавления: −{round((fav.first_price - price) / fav.first_price * 100)}%"
+        drop = round((fav.price - price) / fav.price * 100) if fav.price else 0
+        reached = bool(fav.target_price and price <= fav.target_price)
+        head = (f"🎯 <b>Цена дошла до вашей цели</b> — {money(fav.target_price)}" if reached
+                else f"⭐📉 <b>Избранное подешевело</b> на {drop}%")
+        await self._send_text(user.id, f"{head}\n{self._fav_line(fav)}\n<s>{money(fav.price)}</s> → <b>{money(price)}</b>{total}",
+                              favorite_keyboard(fav.url, fav.id))
+        await repo.update_favorite(fav.id, price=price, checked_at=repo.utcnow(), **({"target_price": None} if reached else {}))
+
+    async def send_reminders(self) -> None:
+        """⏰ Напоминания о сделках. Время выбрал сам человек, поэтому тихие часы не мешают."""
+        for fav, user in await repo.due_reminders(repo.utcnow()):
+            text = f"⏰ <b>Вы просили напомнить</b>\n{self._fav_line(fav)} — {money(fav.price)}\n{stage_label(fav.stage)}"
+            if fav.gone:
+                text += "\n⛔ Уже снято с публикации"
+            if fav.note:
+                text += f"\n📝 {_esc(fav.note[:500])}"
+            await self._send_text(user.id, text, favorite_keyboard(fav.url, fav.id))
+            await repo.update_favorite(fav.id, remind_at=None)          # не ушло — останется и повторится через минуту
 
     @staticmethod
     def _fav_line(fav: Favorite) -> str:

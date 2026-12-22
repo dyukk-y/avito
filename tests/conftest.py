@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import itertools
+import json
 import re
+import time
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlencode
 
 import pytest
 from aiogram import Bot
@@ -14,6 +19,15 @@ from aiogram.types import Chat, Message, User
 
 from avitobot.config import Settings
 from avitobot.db import session as db_session
+
+
+def init_data(token: str, user_id: int, name: str = "Гость", age: int = 0) -> str:
+    """Подпись, как её делает Telegram: https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app"""
+    data = {"auth_date": str(int(time.time()) - age), "query_id": "demo",
+            "user": json.dumps({"id": user_id, "first_name": name}, ensure_ascii=False, separators=(",", ":"))}
+    check = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+    key = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+    return urlencode({**data, "hash": hmac.new(key, check.encode(), hashlib.sha256).hexdigest()})
 
 
 class FakeSession(BaseSession):

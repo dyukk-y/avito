@@ -143,6 +143,8 @@ class Judge:
         v = self.judge(l, repeat=True, check_words=item.is_full or not self.defer_words, check_age=False)
         if v.ok and item.skip_reason == repo.GONE:
             v.reason = repo.GONE
+        if not v.ok and item.skip_reason == repo.RESTORED and item.item_id not in self.hidden:
+            v.rule = v.reason = ""               # человек сам вернул именно это объявление — фильтры его больше не трогают
         rule = RULE_BY_REASON.get(item.skip_reason.removeprefix(JUNK_MARK).strip(), "")
         if v.ok and rule in {"repost", "dupe"} and rule in self.rules:
             v.rule, v.reason = rule, item.skip_reason
