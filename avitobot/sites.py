@@ -1,6 +1,7 @@
 """Площадки (Авито, Дром): единая точка для ссылок и парсеров."""
 from __future__ import annotations
 
+import re
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from .avito import parser as avito_parser
@@ -80,6 +81,10 @@ def parse_item(site: str, html: str, url: str) -> Listing | None:
     return drom_parser.parse_item_page(html, url) if site == "drom" else avito_parser.parse_item_page(html, url)
 
 
-def has_cards_marker(site: str, html: str) -> bool:
-    marker = 'data-ftid="bulls-list_bull"' if site == "drom" else 'data-marker="item"'
-    return marker in html
+# «Ничего не найдено» — сайт сам говорит, что выдача пустая (иначе это могла быть проверка на робота)
+_EMPTY_RE = re.compile(r"ничего\s+не\s+найдено|не\s+найдено\s+ни\s+одного|объявлений\s+не\s+найдено|нет\s+объявлений|"
+                       r"по\s+(?:вашему|данному)\s+запросу\s+(?:ничего|объявлений)|data-marker=\"empty|0\s+объявлений", re.I)
+
+
+def says_empty(html: str) -> bool:
+    return bool(_EMPTY_RE.search(html))

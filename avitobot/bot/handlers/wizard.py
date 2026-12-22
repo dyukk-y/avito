@@ -315,7 +315,10 @@ async def edit_search_wizard(message: Message, state: FSMContext, rt: Runtime, u
         d = {"site": search.site or "avito", "manual_url": search.url, "pmin": search.min_price,
              "pmax": search.max_price, "stop": [], "car": W.from_json(search.car_filters)}
     d.update(edit_id=search.id, interval=search.interval, silent=search.silent, below=search.below_market,
-             name=search.name, _seen_confirm=True)
+             _seen_confirm=True)
+    d.pop("name", None)
+    if not W.auto_name(d, search.name):          # своё название не трогаем, а «… до 50 тыс» обновится вместе с ценой
+        d["name"] = search.name
     load_filters(d, search)
     profile_junk(d, user, rt)
     d["car"] = W.from_json(search.car_filters)
@@ -515,7 +518,7 @@ async def wizard_text(message: Message, state: FSMContext, rt: Runtime, user: Us
             goto = W.next_step(d, "city")
     elif step == "price":
         try:
-            d["pmin"], d["pmax"] = parse_price_range(text)
+            d["pmin"], d["pmax"] = parse_price_range(text, car=quick.is_car_draft(d) or d.get("site") == "drom")
             goto = W.next_step(d, "price")
         except ValueError:
             error = "Не понял цену. Пример: <code>10000-50000</code> или <code>до 30к</code>"
@@ -658,13 +661,13 @@ async def _launch(message: Message, search_id: int, d: dict, user: User, rt: Run
     """Первая проверка сразу после сохранения — и понятный рассказ, что получилось."""
     from .searches import search_card_message
 
-    res = await monitor.check_now(search_id, quiet=True)
+    res = await monitor.check_now(search_id, quiet=True, wait=90)
     # Дром: если такой модели нет в адресах, ищем по марке и фильтруем по названию
     if not res.ok and d.get("site") == "drom" and d.get("model") and "404" in res.error:
-        d2 = {**d, "model": "", "fallback_model": d.get("model_name", "")}
+        d2 = W.add_fallback(d)
         await repo.update_search(search_id, url=W.build_url(d2), is_active=True, error_streak=0, last_error="",
-                                 include_words=d.get("model_name", "").lower(), spec=W.to_json(d2))
-        res = await monitor.check_now(search_id, quiet=True)
+                                 include_words=d2["include"][:500], spec=W.to_json(d2))
+        res = await monitor.check_now(search_id, quiet=True, wait=90)
 
     search = await repo.get_search(search_id)
     if search is None:

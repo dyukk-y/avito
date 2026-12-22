@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+from ..money import short_money
+
 DROM_HOST_RE = re.compile(r"(^|\.)drom\.ru$", re.I)
 _ITEM_RE = re.compile(r"/(\d{6,12})\.html?$")
 _URL_IN_TEXT_RE = re.compile(r"https?://(?:[\w-]+\.)?drom\.ru/[^\s<>\"']*", re.I)
@@ -19,7 +21,13 @@ BRANDS: list[tuple[str, str]] = [
     ("Porsche", "porsche"), ("Opel", "opel"), ("Peugeot", "peugeot"), ("Suzuki", "suzuki"), ("УАЗ", "uaz"),
     ("ГАЗ", "gaz"),
 ]
-BRAND_BY_SLUG = {slug: name for name, slug in BRANDS}
+# Остальные марки: на кнопках не показываем, но текстом понимаем
+MORE_BRANDS: list[tuple[str, str]] = [
+    ("Tesla", "tesla"), ("Infiniti", "infiniti"), ("Daewoo", "daewoo"), ("Citroen", "citroen"), ("Daihatsu", "daihatsu"),
+    ("Isuzu", "isuzu"), ("SsangYong", "ssang_yong"), ("Great Wall", "great_wall"), ("BYD", "byd"), ("Jetour", "jetour"),
+    ("Jaecoo", "jaecoo"), ("Zeekr", "zeekr"), ("Fiat", "fiat"), ("Jeep", "jeep"), ("Cadillac", "cadillac"), ("Lifan", "lifan"),
+]
+BRAND_BY_SLUG = {slug: name for name, slug in [*BRANDS, *MORE_BRANDS]}
 
 # Регионы Дрома: город на кнопке -> код региона в адресе (auto.drom.ru/regionNN/...)
 REGIONS: list[tuple[str, int]] = [
@@ -71,6 +79,10 @@ BRAND_ALIASES: dict[str, str] = {
     "мазду": "mazda", "хонду": "honda", "хёндай": "hyundai", "хендэ": "hyundai", "хендэй": "hyundai",
     "хундэй": "hyundai", "эксид": "exeed", "омода": "omoda", "черри": "chery", "джилли": "geely",
     "лэнд ровер": "land_rover", "рендж ровер": "land_rover", "vw": "volkswagen",
+    "тесла": "tesla", "теслу": "tesla", "инфинити": "infiniti", "дэу": "daewoo", "деу": "daewoo", "ситроен": "citroen",
+    "дайхатсу": "daihatsu", "исузу": "isuzu", "ссангйонг": "ssang_yong", "санг йонг": "ssang_yong", "ssangyong": "ssang_yong",
+    "грейт вол": "great_wall", "бид": "byd", "джетур": "jetour", "джейку": "jaecoo", "зикр": "zeekr", "фиат": "fiat",
+    "кадиллак": "cadillac", "лифан": "lifan",
 }
 
 
@@ -79,7 +91,7 @@ def find_brand(text: str) -> str:
     t = " ".join(text.lower().split())
     if t in BRAND_ALIASES:
         return BRAND_ALIASES[t]
-    for name, slug in BRANDS:
+    for name, slug in [*BRANDS, *MORE_BRANDS]:
         if t == name.lower() or t == slug:
             return slug
     return slugify(text)
@@ -173,8 +185,8 @@ def suggest_name(url: str) -> str:
     else:
         parts.append("Все авто")
     q = dict(parse_qsl(p.query))
-    if q.get("maxprice"):
-        parts.append(f"до {int(q['maxprice']) // 1000} тыс")
+    if q.get("maxprice", "").isdigit():
+        parts.append(f"до {short_money(int(q['maxprice']))}")
     if region:
         parts.append(REGION_BY_CODE.get(int(region[6:]), region))
     elif (p.hostname or "").split(".")[0] not in {"auto", "www", "drom"}:

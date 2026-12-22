@@ -24,10 +24,10 @@ from ..analysis.price import compute_stats
 from ..analysis.score import Score
 from ..avito.fetcher import Fetcher
 from ..avito.parser import BlockedError, Listing
-from ..bot.cards import card_keyboard, card_text, favorite_keyboard, money
+from ..bot.cards import card_keyboard, card_text, favorite_keyboard, fit, money
 from ..config import Settings
 from ..db import repo
-from ..db.models import Favorite, Item, Search, User
+from ..db.models import Favorite, Item, Pending, Search, User
 from ..prefs import dump_rules, search_query, search_rules
 from .judge import JUNK_MARK, NO_WORDS, PRICE_REASONS, Judge, Verdict, merge_full
 
@@ -39,6 +39,9 @@ DEEP_LIMIT = {"avito": 4, "drom": 8}        # сколько объявлени�
 DEEP_PAUSE = timedelta(minutes=30)          # сайт ограничил доступ — временно обходимся карточками
 FAVORITE_EVERY = timedelta(hours=6)
 STOP_AFTER_404 = 3
+TG_DOWN = timedelta(minutes=1)              # Telegram не отвечает — столько не ждём его на каждой карточке, а копим очередь
+FLOOD = 8                                   # столько «новых» сразу после пустой выдачи — это вся выдача, а не новинки
+EMPTY_PAGE = "сайт отдал страницу без объявлений — возможно, просил подтвердить, что вы не робот"
 
 
 def in_quiet(hour: int, start: int | None, end: int | None) -> bool:
@@ -78,6 +81,8 @@ class Monitor:
         self.total_deep = 0
         self._deep_off: dict[str, datetime] = {}
         self._fav_task: asyncio.Task | None = None
+        self._minute_task: asyncio.Task | None = None
+        self._tg_down_until: datetime | None = None
 
     # ------------------------------------------------------------ жизненный цикл
 
@@ -118,7 +123,8 @@ class Monitor:
                     self._spawn(self._guarded_check(search))
                 if datetime.now() - last_flush > timedelta(minutes=1):
                     last_flush = datetime.now()
-                    self._spawn(self._minute_jobs())
+                    if self._minute_task is None or self._minute_task.done():       # прошлая минута ещё не доделана
+                        self._minute_task = self._spawn(self._minute_jobs())
                 if datetime.now() - last_cleanup > timedelta(hours=6):
                     last_cleanup = datetime.now()
                     removed = await repo.cleanup_items(self.settings.KEEP_ITEMS_DAYS)
@@ -155,7 +161,9 @@ class Monitor:
     async def _guarded_check(self, search: Search) -> None:
         try:
             async with self._sem:
-                await self.check(search)
+                current = await repo.get_search(search.id)      # пока ждали очереди, могли удалить, поменять, остановить
+                if current is not None and current.is_active:
+                    await self.check(current)
         except Exception:
             log.exception("Сбой проверки поиска %s", search.id)
         finally:
@@ -164,8 +172,11 @@ class Monitor:
     def is_checking(self, search_id: int) -> bool:
         return search_id in self._running
 
-    async def check_now(self, search_id: int, quiet: bool = False) -> CheckResult:
-        """Проверка по кнопке «🔄 Проверить сейчас»."""
+    async def check_now(self, search_id: int, quiet: bool = False, wait: float = 0) -> CheckResult:
+        """Проверка по кнопке «🔄 Проверить сейчас». wait — сколько секунд ждать, если фоновая проверка уже идёт."""
+        deadline = asyncio.get_running_loop().time() + wait
+        while search_id in self._running and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.5)
         if search_id in self._running:
             return CheckResult(ok=False, error="проверка уже идёт")
         search = await repo.get_search(search_id)
@@ -186,26 +197,34 @@ class Monitor:
         try:
             html = await self.fetcher.get(search.url, use_cache=not manual)
             listings = sites.parse_search(site, html)
-        except LookupError as exc:
-            return await self._on_not_found(search, exc, now, quiet)
         except Exception as exc:
-            return await self._on_error(search, exc, now)
+            failed: Exception | None = exc
+        else:
+            failed = None
 
-        if not listings and not sites.has_cards_marker(site, html):
-            # пустая выдача бывает и на законных основаниях, но без единой карточки это скорее смена вёрстки
-            log.info("Поиск %s: карточек не найдено (размер страницы %d)", search.id, len(html))
-
-        # пока грузилась страница, пользователь мог изменить или удалить отслеживание
+        # пока грузилась страница, пользователь мог изменить, остановить или удалить отслеживание
         url = search.url
-        current = await repo.get_search(search.id)
-        if current is None or current.url != url:
+        current = await self._still_wanted(search, url, manual)
+        if current is None:
             return CheckResult(ok=False, error="отслеживание изменено во время проверки")
         search = current
+        if isinstance(failed, LookupError):
+            return await self._on_not_found(search, failed, now, quiet)
+        if failed is not None:
+            return await self._on_error(search, failed, now)
+
+        # пустая выдача бывает и на законных основаниях, но если сайт об этом не говорит — покажем в статусе
+        warning = "" if listings or sites.says_empty(html) else EMPTY_PAGE
+        if warning:
+            log.info("Поиск %s: карточек не найдено (размер страницы %d)", search.id, len(html))
         user = await repo.get_user(search.user_id)
         if user is None:
             return CheckResult(ok=False, error="нет пользователя")
         if not search.initialized:
-            return await self._first_run(search, user, listings, now, quiet)
+            return await self._first_run(search, user, listings, now, quiet, warning)
+        if len(listings) >= FLOOD and not await repo.has_items(search.id):
+            # раньше страница приходила пустой, и вот выдача открылась: запоминаем её, а не шлём всё подряд как новинки
+            return await self._first_run(search, user, listings, now, quiet=False)
 
         known = await repo.known_items(search.id, [l.item_id for l in listings])
         listings = await self._more_pages(search, listings, known)
@@ -234,6 +253,9 @@ class Monitor:
         sent_or_queued = 0
         for listing, verdict in passed:
             listing, verdict = await self._deep_check(judge, listing, verdict, result)
+            if await self._still_wanted(search, url, manual) is None:
+                log.info("Поиск %s изменён во время проверки — остальное не отправляю", search.id)
+                break                              # не запомненное найдётся снова, когда отслеживание запустят
             if verdict.ok and "dupe" in judge.rules and await repo.notified_elsewhere(user.id, [listing.item_id], search.id):
                 # пока открывали объявление, его уже прислало соседнее отслеживание
                 verdict = Verdict(reason=f"{JUNK_MARK} {RULES['dupe'].reason}", rule="dupe")
@@ -247,6 +269,8 @@ class Monitor:
             elif result.sent < MAX_CARDS_PER_CHECK:
                 if await self._deliver(user, item, listing, search, verdict, mute=mute):
                     result.sent += 1
+                elif (fresh_user := await repo.get_user(user.id)) is None or fresh_user.is_blocked_bot:
+                    break                          # бота заблокировали: остальное найдётся, когда человек вернётся
             else:
                 overflow.append(item)
         if overflow:
@@ -261,11 +285,16 @@ class Monitor:
         await repo.touch_items(search.id, [l.item_id for l in listings])      # одна отметка времени на всю выдачу
         junk = sum(n for r, n in result.skipped.items() if r.startswith(JUNK_MARK))
         await repo.finish_check(search.id, url, found=sent_or_queued, junk=junk,
-                                **self._ok_fields(search, now, len(listings), 0))
+                                **self._ok_fields(search, now, len(listings), 0, warning))
         if sent_or_queued or result.price_drops:
             log.info("Поиск %s «%s»: новых %d, отправлено %d, снижений цены %d, проверено целиком %d, отсеяно %s",
                      search.id, search.name, sent_or_queued, result.sent, result.price_drops, result.deep, result.skipped)
         return result
+
+    async def _still_wanted(self, search: Search, url: str, manual: bool) -> Search | None:
+        """Отслеживание в его нынешнем виде — или None, если его удалили, поменяли выдачу или поставили на паузу."""
+        cur = await repo.get_search(search.id)
+        return cur if cur is not None and cur.url == url and (manual or cur.is_active) else None
 
     async def _save_rejected(self, search: Search, rejected: list[tuple[Listing, Verdict]], result: CheckResult) -> None:
         for _, v in rejected:
@@ -275,9 +304,9 @@ class Monitor:
                              reasons={l.item_id: v.reason for l, v in rejected})
 
     async def _first_run(self, search: Search, user: User, listings: list[Listing], now: datetime,
-                         quiet: bool) -> CheckResult:
+                         quiet: bool, warning: str = "") -> CheckResult:
         """Запоминаем текущую выдачу — и сразу размечаем в ней шлак, чтобы цены и «🏆 Лучшее» считались честно."""
-        result = CheckResult(ok=True, total=len(listings), first_run=True)
+        result = CheckResult(ok=True, total=len(listings), first_run=True, notes=[f"⚠️ Сейчас {warning}."] if warning else [])
         known = await repo.known_items(search.id, [l.item_id for l in listings])
         fresh = [l for l in listings if l.item_id not in known]
         result.new = len(fresh)
@@ -296,7 +325,7 @@ class Monitor:
         await self._save_rejected(search, junk, result)
         await repo.touch_items(search.id, list(known))       # уже знакомые по прежней ссылке — тоже часть новой выдачи
         await repo.finish_check(search.id, search.url, junk=len(junk), initialized=True,
-                                **self._ok_fields(search, now, len(listings), 0))
+                                **self._ok_fields(search, now, len(listings), 0, warning))
         if not quiet:
             stats = compute_stats([l.price for l, _ in good if l.price])
             text = (f"✅ <b>{_esc(search.name)}</b>: запомнил {len(listings)} объявлений в выдаче"
@@ -307,7 +336,7 @@ class Monitor:
                          f"медиана {money(stats.median)}")
             if not listings:
                 text += ("\n\n⚠️ В выдаче не нашлось ни одного объявления. Если на сайте они есть — "
-                         "возможно, сайт показал проверку. Бот попробует снова.")
+                         "возможно, сайт показал проверку. Бот попробует снова и сам запомнит выдачу, когда она откроется.")
             if note:
                 text += f"\n\n{note}"
             await self._send_text(search.user_id, text)
@@ -384,34 +413,40 @@ class Monitor:
                            in_quiet_now: bool, mute: bool) -> None:
         """Считаем от последней цены, о которой знает пользователь: пять раз по −2% — это тоже −10%."""
         drop_min = int(judge.prefs["drop"]) / 100
+        s = judge.search
         for l in listings:
             old = known.get(l.item_id)
             if not old or l.price is None or l.price == old.price:
                 continue
             base = old.base_price or old.price
-            if old.price and l.price < old.price and old.skip_reason.startswith(PRICE_REASONS):
-                # раньше не подходило только по цене, а теперь — подходит: для пользователя это новое объявление
-                v = judge.judge(l, repeat=True, check_words=not judge.defer_words, check_age=False)
+            # раньше не подходило только по цене, а теперь подходит — для пользователя это новое объявление
+            was_dear = bool(old.price and l.price < old.price and (
+                old.skip_reason.startswith(PRICE_REASONS) or (not old.skip_reason and s.max_price and old.price > s.max_price)))
+            dropped = bool(drop_min > 0 and base and l.price < base and (base - l.price) / base >= drop_min
+                           and not old.skip_reason.startswith(JUNK_MARK))
+            new_base = None if base else l.price
+            if was_dear or dropped:
+                v = judge.recheck(old, l)
+                shown = l
+                if v.ok and not old.is_full:             # раньше не открывали — самое время прочитать целиком
+                    shown, v = await self._deep_check(judge, l, v, result)
+                    if await repo.get_item(old.id) is None:
+                        return                           # отслеживание удалили
+                    if shown.is_full:
+                        await repo.save_full_item(old.id, shown)
                 if v.ok:
-                    await repo.update_item(old.id, price=l.price, base_price=l.price, skip_reason="", notified=True)
+                    was = old.price if was_dear else base
+                    await repo.update_item(old.id, price=l.price, base_price=l.price, last_seen=repo.utcnow(),
+                                           **({"skip_reason": "", "notified": True} if was_dear else {}))
                     result.price_drops += 1
                     if in_quiet_now:
-                        await repo.add_pending(judge.user.id, old.id, "price", old.price)
+                        await repo.add_pending(judge.user.id, old.id, "price", was)
                     else:
-                        await self._deliver(judge.user, old, l, judge.search, v, kind="price", old_price=old.price, mute=mute)
+                        await self._deliver(judge.user, old, shown, s, v, kind="price", old_price=was, mute=mute)
                     continue
-            if (drop_min > 0 and base and l.price < base and (base - l.price) / base >= drop_min
-                    and not old.skip_reason.startswith(JUNK_MARK)):
-                v = judge.judge(l, repeat=True, check_words=not judge.defer_words, check_age=False)
-                if v.ok:
-                    await repo.update_item_price(old.id, l.price, base_price=l.price)
-                    result.price_drops += 1
-                    if in_quiet_now:
-                        await repo.add_pending(judge.user.id, old.id, "price", base)
-                    else:
-                        await self._deliver(judge.user, old, l, judge.search, v, kind="price", old_price=base, mute=mute)
-                    continue
-            await repo.update_item_price(old.id, l.price, base_price=None if base else l.price)
+                if not old.notified:                     # не подошло и после снижения — запомним почему
+                    await repo.update_item(old.id, skip_reason=v.reason[:80])
+            await repo.update_item_price(old.id, l.price, base_price=new_base)
 
     async def _relevance_guard(self, search: Search, user: User, listings: list[Listing]) -> str:
         """Если названия в выдаче почти не содержат слов запроса (синонимы, другое написание),
@@ -427,9 +462,9 @@ class Monitor:
         return ("🎯 В названиях объявлений этой выдачи редко встречаются слова вашего запроса, поэтому правило "
                 "«не по запросу» для этого отслеживания выключено — иначе оно отсеяло бы почти всё.")
 
-    def _ok_fields(self, search: Search, now: datetime, count: int, streak: int) -> dict:
+    def _ok_fields(self, search: Search, now: datetime, count: int, streak: int, warning: str = "") -> dict:
         jitter = random.uniform(0.85, 1.2)
-        return dict(checks=Search.checks + 1, last_check_at=now, last_ok_at=now, last_error="",
+        return dict(checks=Search.checks + 1, last_check_at=now, last_ok_at=now, last_error=warning,
                     error_streak=streak, last_count=count,
                     next_check_at=now + timedelta(seconds=int(search.interval * jitter)))
 
@@ -465,15 +500,26 @@ class Monitor:
 
     # ------------------------------------------------------------ отправка
 
+    @property
+    def tg_down(self) -> bool:
+        return self._tg_down_until is not None and datetime.now() < self._tg_down_until
+
     async def _deliver(self, user: User, item: Item, listing: Listing, search: Search, v: Verdict, kind: str = "new",
-                       old_price: int | None = None, mute: bool | None = None) -> bool:
-        """Отправка, которая не теряет объявления: не вышло (сеть, перезапуск) — в очередь, уйдёт через минуту."""
+                       old_price: int | None = None, mute: bool | None = None, queued: bool = False) -> bool:
+        """Отправка, которая не теряет объявления: не вышло (сеть, перезапуск) — в очередь, уйдёт через минуту.
+
+        queued — объявление уже в очереди: при неудаче просто остаётся там."""
         try:
+            if self.tg_down and not queued:
+                raise ConnectionError("Telegram не отвечает")
             return await self.send_card(user, item, listing, search, v.market, kind, old_price, mute, v.score)
         except asyncio.CancelledError:
-            await repo.add_pending(user.id, item.id, kind, old_price)
+            if not queued:
+                await repo.add_pending(user.id, item.id, kind, old_price)
             raise
         except Exception as exc:
+            if queued:
+                raise
             log.warning("Карточка %s не доставлена (%s) — повторю позже", item.item_id, exc)
             await repo.add_pending(user.id, item.id, kind, old_price)
             return False
@@ -506,9 +552,11 @@ class Monitor:
 
     async def _send_overflow(self, user_id: int, search: Search, items: list[Item]) -> None:
         lines = [f"➕ Ещё {len(items)} новых в «{_esc(search.name)}»:"]
-        for it in items[:25]:
-            lines.append(f"• <a href=\"{_esc(it.url)}\">{_esc(it.title[:60])}</a> — {money(it.price)}")
-        await self._send_text(user_id, "\n".join(lines))
+        lines += [f"• <a href=\"{_esc(it.url)}\">{_esc(it.title[:60])}</a> — {money(it.price)}" for it in items[:40]]
+        rest = len(items) - 40
+        if rest > 0:
+            lines.append(f"…и ещё {rest} — смотрите «📋 Последние» в карточке отслеживания")
+        await self._send_text(user_id, fit(lines, more="…"))
 
     async def _send_text(self, chat_id: int, text: str, kb: InlineKeyboardMarkup | None = None,
                          preview_url: str | None = None, silent: bool = False) -> bool:
@@ -525,14 +573,23 @@ class Monitor:
         return False
 
     async def _call(self, method, **kwargs):
-        for pause in (2, 5):
+        """Вызов Telegram с повторами. Связи нет совсем — запоминаем это, чтобы остальные сразу шли в очередь."""
+        pauses = (0,) if self.tg_down else (2, 5, 0)
+        for n, pause in enumerate(pauses, 1):
             try:
-                return await method(**kwargs)
+                out = await method(**kwargs)
+                self._tg_down_until = None
+                return out
             except TelegramRetryAfter as exc:
+                if n == len(pauses):
+                    raise
                 await asyncio.sleep(exc.retry_after + 1)
             except (TelegramNetworkError, TelegramServerError):
+                if n == len(pauses):
+                    self._tg_down_until = datetime.now() + TG_DOWN
+                    raise
                 await asyncio.sleep(pause)
-        return await method(**kwargs)
+        raise AssertionError("недостижимо")
 
     # ------------------------------------------------------------ тихие часы
 
@@ -542,42 +599,49 @@ class Monitor:
             user = await repo.get_user(user_id)
             if user is None or in_quiet(hour, user.quiet_from, user.quiet_to):
                 continue
-            rows = await repo.pop_pending(user_id)
-            if not rows:
-                continue
-            if len(rows) <= 5:
-                judges: dict[int, Judge] = {}
-                for p, item, search in rows:
-                    if search.id not in judges:
-                        judges[search.id] = await Judge.build(search, user, self.settings)
-                    listing = repo.item_to_listing(item)
-                    await self._deliver(user, item, listing, search, judges[search.id].look(listing), kind=p.kind,
-                                        old_price=p.old_price)
-                continue
-            lines = [f"🌙 <b>Пока вы отдыхали</b> — {len(rows)} уведомлений:"]
-            for p, item, search in rows[:40]:
-                mark = "📉" if p.kind == "price" else "🆕"
-                lines.append(f"{mark} <a href=\"{_esc(item.url)}\">{_esc(item.title[:55])}</a> — {money(item.price)}"
-                             f" <i>({_esc(search.name[:25])})</i>")
-            if len(rows) > 40:
-                lines.append(f"…и ещё {len(rows) - 40}")
+            rows = await repo.list_pending(user_id)
             try:
-                await self._send_text(user_id, "\n".join(lines))
+                if len(rows) <= 5:
+                    await self._flush_cards(user, rows)
+                elif rows:
+                    await self._send_text(user_id, self._night_summary(rows))
+                    await repo.delete_pending([p.id for p, _, _ in rows])
             except Exception as exc:
-                log.warning("Сводка пользователю %s не доставлена (%s) — повторю позже", user_id, exc)
-                for p, item, _ in rows:
-                    await repo.add_pending(user_id, item.id, p.kind, p.old_price)
+                log.warning("Очередь пользователя %s не доставлена (%s) — повторю позже", user_id, exc)
+                if self.tg_down:
+                    return                               # остальным сейчас тоже не дойдёт
+
+    async def _flush_cards(self, user: User, rows: list[tuple[Pending, Item, Search]]) -> None:
+        judges: dict[int, Judge] = {}
+        for p, item, search in rows:
+            if search.id not in judges:
+                judges[search.id] = await Judge.build(search, user, self.settings, [i.item_id for _, i, _ in rows])
+            judge = judges[search.id]
+            if item.item_id not in judge.hidden:         # скрыли, пока ждало в очереди
+                listing = repo.item_to_listing(item)
+                await self._deliver(user, item, listing, search, judge.look(listing), kind=p.kind, old_price=p.old_price,
+                                    mute=bool(search.silent or judge.prefs["silent"]), queued=True)
+            await repo.delete_pending([p.id])
+
+    @staticmethod
+    def _night_summary(rows: list[tuple[Pending, Item, Search]]) -> str:
+        lines = [f"🌙 <b>Пока вы отдыхали</b> — {len(rows)} уведомлений:"]
+        for p, item, search in rows[:60]:
+            mark = "📉" if p.kind == "price" else "🆕"
+            lines.append(f"{mark} <a href=\"{_esc(item.url)}\">{_esc(item.title[:55])}</a> — {money(item.price)}"
+                         f" <i>({_esc(search.name[:25])})</i>")
+        return fit(lines, more="…остальное — «📋 Последние» в карточке отслеживания")
 
     # ------------------------------------------------------------ лучшее сейчас и сводка дня
 
     async def best_items(self, search: Search, user: User, limit: int = 5) -> list[tuple[Item, Listing, Verdict]]:
         """🏆 Лучшие объявления из текущей выдачи: прошли все фильтры, отсортированы по оценке."""
-        items = await repo.current_items(search.id)
+        items = await repo.current_items(search.id, limit=250, with_junk=True)       # пометки 🧹 проверяем заново
         judge = await Judge.build(search, user, self.settings, [i.item_id for i in items])
         rated = []
         for item in items:
             listing = repo.item_to_listing(item)
-            v = judge.judge(listing, repeat=True, check_words=not judge.defer_words, check_age=False)
+            v = judge.recheck(item)
             if v.ok and v.score:
                 rated.append((item, listing, v))
         rated.sort(key=lambda x: -x[2].score.value)
@@ -590,7 +654,7 @@ class Monitor:
         passed = 0
         reasons: dict[str, int] = {}
         for item in items:
-            v = judge.judge(repo.item_to_listing(item), repeat=True, check_words=not judge.defer_words, check_age=False)
+            v = judge.recheck(item)
             if v.ok:
                 passed += 1
             else:
@@ -630,16 +694,20 @@ class Monitor:
                 lines.append(f"{value} · <a href=\"{_esc(item.url)}\">{_esc(item.title[:55])}</a> — {money(item.price)}")
         elif not sent:
             lines.append("\nНового за сутки не было. Если так каждый день — попробуйте расширить цену или город.")
-        return "\n".join(lines)[:4000]
+        return fit(lines, more="…")
 
     async def send_digests(self) -> None:
         now = self.now_local()
         today = now.date().isoformat()
         for user in await repo.users_for_digest(now.hour, today):
             await repo.update_user(user.id, digest_last=today)
-            text = await self.digest_text(user)
-            if text:
-                await self._send_text(user.id, text)
+            try:
+                text = await self.digest_text(user)
+                if text:
+                    await self._send_text(user.id, text)
+            except Exception as exc:                     # сбой у одного — не повод оставить без сводки остальных
+                log.warning("Сводка дня пользователю %s не доставлена (%s) — повторю позже", user.id, exc)
+                await repo.update_user(user.id, digest_last=user.digest_last)
 
     # ------------------------------------------------------------ избранное: цена и снятие с публикации
 
@@ -666,9 +734,9 @@ class Monitor:
             await repo.update_favorite(fav.id, checked_at=now - FAVORITE_EVERY + timedelta(hours=1))
             return True
         if gone:
-            await repo.update_favorite(fav.id, checked_at=now, gone=True)
             await self._send_text(user.id, f"⭐ <b>Снято с публикации</b>\n{self._fav_line(fav)}\n"
                                            "<i>Видимо, продано. Оставил в избранном с пометкой ⛔.</i>")
+            await repo.update_favorite(fav.id, checked_at=now, gone=True)
             return True
         price = full.price if full else None
         if price and fav.price and price < fav.price:

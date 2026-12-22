@@ -57,9 +57,7 @@ async def set_user_allowed(user_id: int, allowed: bool) -> bool:
             s.add(user)
         else:
             user.is_allowed = allowed
-        if not allowed:
-            await s.execute(update(Search).where(Search.user_id == user_id).values(is_active=False))
-        await s.commit()
+        await s.commit()          # отслеживания не трогаем: без доступа они не проверяются, вернут доступ — продолжатся
         return True
 
 
@@ -73,10 +71,8 @@ async def list_users(limit: int = 50) -> list[tuple[User, int]]:
 
 
 async def mark_user_blocked_bot(user_id: int) -> None:
-    async with session() as s:
-        await s.execute(update(User).where(User.id == user_id).values(is_blocked_bot=True))
-        await s.execute(update(Search).where(Search.user_id == user_id).values(is_active=False))
-        await s.commit()
+    """Человек заблокировал бота: проверки замирают (см. due_searches) и сами продолжатся, когда он вернётся."""
+    await update_user(user_id, is_blocked_bot=True)
 
 
 # --------------------------------------------------------------- поиски
@@ -455,19 +451,24 @@ async def add_pending(user_id: int, item_pk: int, kind: str, old_price: int | No
 
 async def users_with_pending() -> list[int]:
     async with session() as s:
-        return list(await s.scalars(select(Pending.user_id).distinct()))
+        return list(await s.scalars(select(Pending.user_id).join(User, User.id == Pending.user_id)
+                                    .where(User.is_allowed.is_(True), User.is_blocked_bot.is_(False)).distinct()))
 
 
-async def pop_pending(user_id: int) -> list[tuple[Pending, Item, Search]]:
-    """Забирает очередь; что не удалось доставить, вызывающий кладёт обратно через add_pending."""
+async def list_pending(user_id: int) -> list[tuple[Pending, Item, Search]]:
+    """Очередь пользователя. Строка удаляется только после доставки — перезапуск бота ничего не теряет."""
     async with session() as s:
         rows = (await s.execute(
             select(Pending, Item, Search).join(Item, Item.id == Pending.item_pk)
             .join(Search, Search.id == Item.search_id)
             .where(Pending.user_id == user_id).order_by(Pending.id))).all()
-        await s.execute(delete(Pending).where(Pending.user_id == user_id))
-        await s.commit()
         return [(p, i, se) for p, i, se in rows]
+
+
+async def delete_pending(ids: list[int]) -> None:
+    async with session() as s:
+        await s.execute(delete(Pending).where(Pending.id.in_(ids)))
+        await s.commit()
 
 
 # --------------------------------------------------------------- настройки бота (key-value)
@@ -498,6 +499,12 @@ async def search_items(search_id: int, limit: int = 10, order: str = "new") -> l
         else:
             q = q.order_by(Item.first_seen.desc(), Item.id.desc())
         return list(await s.scalars(q.limit(limit)))
+
+
+async def has_items(search_id: int) -> bool:
+    """Видел ли бот хоть одно объявление нынешней выдачи."""
+    async with session() as s:
+        return await s.scalar(select(Item.id).where(Item.search_id == search_id, _in_scope(search_id)).limit(1)) is not None
 
 
 async def current_items(search_id: int, hours: float = 26, limit: int = 150, with_junk: bool = False) -> list[Item]:

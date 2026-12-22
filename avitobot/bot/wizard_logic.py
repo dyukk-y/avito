@@ -9,6 +9,7 @@ from ..analysis.questions import fmt_price
 from ..avito import urls as av
 from ..drom import models as dm
 from ..drom import urls as dr
+from ..money import short_money
 
 # Готовые наборы стоп-слов — на случай, когда 🧹 фильтр шлака выключен или его правило отключено
 STOP_PRESETS: dict[str, tuple[str, str]] = {
@@ -115,15 +116,35 @@ def set_model(d: dict, brand: str, text: str) -> None:
         d["model"], d["model_name"] = dr.slugify(text), text.strip().title()[:40]
 
 
+def add_fallback(d: dict) -> dict:
+    """Такой модели нет в адресах Дрома: ищем по марке, а модель — по названию. Нужные слова пользователя остаются."""
+    from ..monitor.filters import parse_words
+    model = (d.get("model_name") or "").lower()
+    own = parse_words(d.get("include"))
+    return {**d, "model": "", "fallback_model": d.get("model_name", ""),
+            "include": ", ".join(f"{model} + {w}" for w in own) if own else model}
+
+
 def drop_fallback(d: dict) -> None:
-    """Марку или модель меняют — старый фильтр по названию модели больше не нужен."""
-    if d.pop("fallback_model", None):
-        d["include"] = ""
+    """Марку или модель меняют — фильтр по названию прежней модели больше не нужен, слова пользователя остаются."""
+    from ..monitor.filters import parse_words
+    model = " ".join((d.pop("fallback_model", None) or "").lower().replace("ё", "е").split())
+    if model:
+        words = [w for w in parse_words(d.get("include")) if w != model]
+        d["include"] = ", ".join(w.removeprefix(f"{model} + ") for w in words)
 
 
 def car_filters(d: dict) -> dict:
     car = {k: v for k, v in (d.get("car") or {}).items() if v not in (None, [], 0, False, "")}
     return car
+
+
+def auto_name(spec: dict, name: str) -> bool:
+    """Название придумал бот, а не человек: при смене цены или города его надо обновлять."""
+    bare = {k: v for k, v in spec.items() if k != "name"}
+    old = [f"до {bare['pmax'] // 1000} тыс", f"до {bare['pmax'] / 1e6:.1f}".rstrip("0").rstrip(".") + " млн"] if bare.get("pmax") else []
+    auto = default_name(bare)
+    return name in {auto, *(auto.replace(f"до {short_money(bare['pmax'])}", x) for x in old)}
 
 
 def default_name(d: dict) -> str:
@@ -152,14 +173,6 @@ def default_name(d: dict) -> str:
         parts.append(f"до {short_money(d['pmax'])}")
     parts.append(av.city_title(d.get("city") or av.ALL_RUSSIA))
     return " · ".join(parts)[:60]
-
-
-def short_money(v: int) -> str:
-    if v >= 1_000_000:
-        return f"{v / 1_000_000:.1f}".rstrip("0").rstrip(".") + " млн"
-    if v >= 1000:
-        return f"{v // 1000} тыс"
-    return str(v)
 
 
 def price_label(pmin: int | None, pmax: int | None) -> str:
@@ -251,7 +264,7 @@ def summary(d: dict, with_url: bool = False, with_site: bool = True) -> str:
 
 def to_json(d: dict) -> str:
     # слова, правила шлака и порог оценки хранятся в самом отслеживании — в черновике были бы их устаревшие копии
-    skip = {"edit_id", "msg_id", "step", "include", "own_stop", "junk", "junk_rules", "min_score"}
+    skip = {"edit_id", "name", "msg_id", "step", "include", "own_stop", "junk", "junk_rules", "min_score"}
     clean = {k: v for k, v in d.items() if not k.startswith("_") and k not in skip}
     return json.dumps(clean, ensure_ascii=False)
 

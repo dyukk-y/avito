@@ -21,6 +21,7 @@ from ...db.session import backup as backup_db
 from ...monitor.service import Monitor
 from ...runtime import Runtime, parse_proxy_lines
 from ..callbacks import AdmCB, AdminCB
+from ..cards import fit
 from ..keyboards import MENU_BUTTONS, cancel_menu, fmt_interval, main_menu
 
 log = logging.getLogger(__name__)
@@ -170,7 +171,7 @@ async def cb_admin(cb: CallbackQuery, callback_data: AdmCB, is_admin: bool, rt: 
                 mark = "⛔"
             elif u.is_blocked_bot:
                 mark = "🚫"
-            name = escape(u.full_name or "—")[:25] + (f" @{escape(u.username)}" if u.username else "")
+            name = escape((u.full_name or "—")[:25]) + (f" @{escape(u.username)}" if u.username else "")
             lines.append(f"{mark} {name} · <code>{u.id}</code> · отслеживаний {n}")
             if u.id == rt.owner_id:
                 continue
@@ -182,7 +183,7 @@ async def cb_admin(cb: CallbackQuery, callback_data: AdmCB, is_admin: bool, rt: 
                        _b("👑 Админ" if not rt.is_admin(u.id) else "Снять админа", "uadm", u.id),
                        _b("⛔", "uban", u.id))
         kb.row(_b("⬅️ Назад", "home"))
-        await _edit(cb, "\n".join(lines)[:4000], kb.as_markup())
+        await _edit(cb, fit(lines), kb.as_markup())
         await cb.answer(note)
         return
     elif a in {"px", "pxdel", "pxclr", "pxtest"}:
@@ -244,7 +245,7 @@ def _proxies_view(rt: Runtime, results: dict[int, str]) -> tuple[str, InlineKeyb
     if rt.proxies:
         kb.row(_b("🗑 Удалить все", "pxclr"))
     kb.row(_b("⬅️ Назад", "home"))
-    return "\n".join(lines), kb.as_markup()
+    return fit(lines, more="…"), kb.as_markup()
 
 
 @router.message(AdminForm.proxies, F.text, ~F.text.in_(MENU_BUTTONS))
@@ -301,7 +302,7 @@ async def cmd_users(message: Message, is_admin: bool) -> None:
         mark = "🚫" if u.is_blocked_bot else ("✅" if u.is_allowed else "🔒")
         name = escape(u.full_name or "—") + (f" @{escape(u.username)}" if u.username else "")
         lines.append(f"{mark} <code>{u.id}</code> {name} — отслеживаний {n}")
-    await message.answer("\n".join(lines)[:4000])
+    await message.answer(fit(lines))
 
 
 @router.message(Command("allow", "deny"))

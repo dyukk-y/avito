@@ -1,7 +1,8 @@
 """Тексты карточек объявлений и экранов вопросов продавцу."""
 from __future__ import annotations
 
-from html import escape
+import re
+from html import escape, unescape
 
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -15,6 +16,28 @@ from ..avito.urls import CATEGORY_NAMES
 from .callbacks import FB, QCB, ItemCB
 
 COPY_LIMIT = 256  # ограничение Telegram для кнопки «скопировать»
+
+
+MESSAGE_LIMIT = 4096
+
+
+def visible_len(html: str) -> int:
+    """Длина так, как её считает Telegram: без тегов, эмодзи — за два знака."""
+    return len(unescape(re.sub(r"<[^>]*>", "", html)).encode("utf-16-le")) // 2
+
+
+def fit(lines: list[str], limit: int = MESSAGE_LIMIT, more: str = "") -> str:
+    """Сколько целых строк поместится в сообщение. Резать готовый текст нельзя: оборванный тег Telegram не примет."""
+    out: list[str] = []
+    size = 0
+    room = limit - (visible_len(more) + 1 if more else 0)
+    for i, line in enumerate(lines):
+        n = visible_len(line) + (1 if out else 0)
+        if size + n > (limit if i == len(lines) - 1 else room):
+            return "\n".join([*out, more] if more else out)
+        out.append(line)
+        size += n
+    return "\n".join(out)
 
 
 def money(value: int | None) -> str:
@@ -82,12 +105,10 @@ def card_text(l: Listing, a: Analysis, search_name: str = "", market: Market | N
     if search_name:
         lines.append(f"🔎 {escape(search_name)}" + (" · 🔬 проверено целиком" if l.is_full and kind != "link" else ""))
     text = "\n".join(lines)
-    if len(text) > max_len:  # подпись к фото ограничена 1024 символами: сначала жертвуем описанием
+    if visible_len(text) > max_len:  # подпись к фото ограничена 1024 символами: сначала жертвуем описанием
         lines = [line for line in lines if not line.startswith("\n<i>")]
         text = "\n".join(lines)
-    if len(text) > max_len:
-        text = "\n".join(lines[:2])
-    return text
+    return fit(lines, max_len) if visible_len(text) > max_len else text
 
 
 def _cut(text: str, n: int) -> str:
@@ -149,7 +170,16 @@ def favorite_keyboard(url: str) -> InlineKeyboardMarkup:
 
 def full_text(l: Listing, a: Analysis, market: Market | None = None, score: Score | None = None,
               first_price: int | None = None) -> str:
-    """Подробный разбор объявления (со страницы объявления)."""
+    """Подробный разбор объявления (со страницы объявления). Не помещается — короче описание, а не выводы."""
+    for size in (1800, 1000, 400, 0):
+        lines = _full_lines(l, a, market, score, first_price, size)
+        if visible_len("\n".join(lines)) <= MESSAGE_LIMIT - 200:              # запас на приписки «снято», «сайт ограничил»
+            break
+    return fit(lines, MESSAGE_LIMIT - 200)
+
+
+def _full_lines(l: Listing, a: Analysis, market: Market | None, score: Score | None, first_price: int | None,
+                size: int) -> list[str]:
     lines = [f"🔍 <b>{escape(l.title)}</b>", f"💰 <b>{money(l.price)}</b>"]
     if first_price and l.price and l.price < first_price:
         lines.append(f"📉 Подешевело с момента, как я его увидел: было {fmt_price(first_price)} ₽ "
@@ -174,9 +204,9 @@ def full_text(l: Listing, a: Analysis, market: Market | None = None, score: Scor
         lines.append("🚚 Можно купить с Авито Доставкой")
     if l.params:
         lines.append("\n<b>Характеристики:</b>")
-        lines.extend(f"• {escape(k)}: {escape(v)}" for k, v in list(l.params.items())[:15])
-    if l.description:
-        lines.append(f"\n<b>Описание:</b>\n<blockquote expandable>{escape(_cut(l.description, 1800))}</blockquote>")
+        lines.extend(f"• {escape(_cut(k, 60))}: {escape(_cut(v, 120))}" for k, v in list(l.params.items())[:15])
+    if l.description and size:
+        lines.append(f"\n<b>Описание:</b>\n<blockquote expandable>{escape(_cut(l.description, size))}</blockquote>")
     lines.append("")
     lines.append("<b>🧠 Разбор:</b>")
     lines.append(f"• Состояние: {escape(a.condition) if a.condition else 'не указано — стоит спросить'}")
@@ -195,7 +225,7 @@ def full_text(l: Listing, a: Analysis, market: Market | None = None, score: Scor
     else:
         lines.append("\n<i>Совет: оплачивайте только при встрече или через Авито Доставку, "
                      "не переходите по ссылкам из переписки.</i>")
-    return "\n".join(lines)[:4000]
+    return lines
 
 
 # --------------------------------------------------------------- вопросы продавцу

@@ -43,6 +43,13 @@ _NO_AFTER = re.compile(r"^[\w-]*(?:\s+[\w-]+){0,4}\s*[—:-]?\s*\bнет\w{0,1}\
 # «арестов, штрафов, залогов нет» — перечисление в родительном падеже (а «в залоге, торга нет» — не отрицание)
 _LIST_NO_AFTER = re.compile(r"^(?:\w*(?:ов|ев|ей|ий))(?:(?:,\s*|\s+и\s+)[\w-]+(?:\s+на\s+[\w-]+)?){1,4}\s*[—:-]?\s*\bнет\b", re.I)
 _SELF_NEG = re.compile(r"^\W*(?:без|не|нет)\b", re.I)
+# Состояние самой вещи («не включается», «экран разбит», «в залоге»). Соседняя часть фразы его не отменяет:
+# «без коробки, экран разбит», «на запчасти, звонить не надо» — это всё равно разбит и на запчасти
+_STATE = re.compile(r"^\W*(?:не|в|во|на|под|по|после|был\w*)\s|(?:[бл]ит|топлен|топлен+ик|сгорел|умер|залочен|блокирован|исправ[еа]?н|"
+                    r"ломан|мертв|крашен|стучит|клинил\w*|тотал)(?:[аоыи]|ый|ая|ое|ые|ой|ую|ого)?$", re.I)
+_NEG_LIST_NEAR = re.compile(rf"\b(?:без|нет|никаких|ни|отсутству\w+)\b(?:(?!\b{_BREAK}\b)[^:,]){{0,60}}$", re.I)
+_NOT_SOLD = re.compile(r"^[\w-]*\s+не\s+прода(?:ю|м|ем|ет|ж)\w*", re.I)                          # «на запчасти не продаю»
+_STATE_AFTER = re.compile(r"^[\w-]*(?:[\s,/]+(?:[\w-]+)){0,5}?[\s,—-]+не\s+(?:наход|состо|числ|был|имеет|замеч|обнаруж|выявл)\w*", re.I)
 _CLOSED_AFTER = re.compile(r"^[\w-]*(?:[\s,]+[\w-]+){0,3}\s+(?:погаш|закрыт|снят|выплач|исключ)\w*", re.I)
 # Личный опыт продавца, а не предложение: «брал в кредит», «покупалась в автосалоне», «привезена с аукциона»
 _PAST = re.compile(r"\b(?:брал\w*|взял\w*|взят\w*|купил\w*|куплен\w*|покупал\w*|приобрет\w*|приобрел\w*|обслужив\w*|привез\w+|"
@@ -56,9 +63,12 @@ def is_negated(text: str, start: int, end: int, past: bool = False) -> bool:
     m = _SENTENCE_END.search(text, end)
     right_cut = m.start() if m else len(text)
     before, after = text[max(left_cut, start - 90):start], text[end:min(right_cut, end + 70)]
-    if _NEG_NEAR.search(before) or _NEG_LIST.search(before):
+    word_end = re.match(r"\w*", after).group()                                # type: ignore[union-attr]
+    state = bool(_STATE.search(text[start:end] + word_end))
+    if _NEG_NEAR.search(before) or (_NEG_LIST_NEAR if state else _NEG_LIST).search(before):
         return True
-    if _NEG_AFTER.search(after) or _CLOSED_AFTER.search(after):
+    near = after[len(word_end):].split(",", 1)[0] if state else after           # дальше запятой — уже о другом
+    if _NEG_AFTER.search(near) or (state and (_STATE_AFTER.search(after) or _NOT_SOLD.search(after))) or _CLOSED_AFTER.search(after):
         return True
     if not _SELF_NEG.search(text[start:end]):          # «без документов, торга нет» — это всё ещё «без документов»
         tail = re.search(r"[\w-]*$", text[:end]).group()    # type: ignore[union-attr]

@@ -20,7 +20,7 @@ from ...db.models import Search, User
 from ...drom import urls as dr
 from ...monitor.filters import parse_words
 from ..callbacks import FB, JunkCB, SearchCB, SetCB, SiteCB
-from ..cards import money
+from ..cards import fit, money
 from ..keyboards import MENU_BUTTONS, cancel_menu, fmt_interval, main_menu
 
 router = Router(name="profiles")
@@ -345,7 +345,7 @@ async def cb_skipped(cb: CallbackQuery, callback_data: SearchCB, user: User) -> 
     if nav:
         kb.row(*nav)
     kb.row(InlineKeyboardButton(text="🎛 Фильтры", callback_data=SearchCB(action="filters", id=s.id).pack()))
-    text = "\n".join(lines)[:4000]
+    text = fit(lines)
     if (cb.message.text or "").startswith("🗑 Что отсеяно"):       # листаем в том же сообщении
         await _edit(cb, text, kb.as_markup())
     else:

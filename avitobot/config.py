@@ -67,7 +67,8 @@ class Settings(BaseSettings):
 
     @cached_property
     def proxies(self) -> list[str]:
-        return [p.strip() for p in self.PROXIES.replace("\n", ",").split(",") if p.strip()]
+        from .runtime import parse_proxy_lines  # те же форматы, что и в боте
+        return parse_proxy_lines(self.PROXIES)[0]
 
     @cached_property
     def tz(self) -> ZoneInfo:

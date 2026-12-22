@@ -6,14 +6,14 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 from ..analysis.cars import passes_car_filters
-from ..analysis.junk import RULES, JunkContext, junk_rule
+from ..analysis.junk import RULE_BY_REASON, RULES, JunkContext, junk_rule
 from ..analysis.market import Market, Sample, market_for
 from ..analysis.score import Score, score_listing
 from ..analysis.text import Analysis, analyze
 from ..avito.parser import Listing, parse_age
 from ..config import Settings
 from ..db import repo
-from ..db.models import Search, User
+from ..db.models import Item, Search, User
 from ..prefs import search_is_auto, search_query, search_rules, search_spec, site_prefs
 from .filters import parse_words, passes
 
@@ -130,6 +130,22 @@ class Judge:
                 return v
         if s.min_score and v.score and v.score.value < s.min_score:
             v.reason = f"оценка ниже {s.min_score}"
+        return v
+
+    def recheck(self, item: Item, card: Listing | None = None) -> Verdict:
+        """Знакомое объявление — по нынешним фильтрам. card — свежая карточка из выдачи (с новой ценой).
+
+        Если объявление уже открывали, судим по полному тексту. Старая пометка 🧹 не приговор: правило могли выключить.
+        А вот «перевыложенное» и «уже присылал» по самому объявлению не увидеть — верим пометке, пока правило включено.
+        """
+        stored = repo.item_to_listing(item)
+        l = stored if card is None else (merge_full(card, stored) if item.is_full else None) or card
+        v = self.judge(l, repeat=True, check_words=item.is_full or not self.defer_words, check_age=False)
+        if v.ok and item.skip_reason == repo.GONE:
+            v.reason = repo.GONE
+        rule = RULE_BY_REASON.get(item.skip_reason.removeprefix(JUNK_MARK).strip(), "")
+        if v.ok and rule in {"repost", "dupe"} and rule in self.rules:
+            v.rule, v.reason = rule, item.skip_reason
         return v
 
 

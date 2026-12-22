@@ -98,7 +98,7 @@ async def cb_sellers(cb: CallbackQuery, callback_data: SellerCB, user: User) -> 
     sellers = await repo.blocked_sellers(user.id)
     lines = ["🚷 <b>Чёрный список продавцов</b>\n"]
     if sellers:
-        lines += [f"{n}. {escape(x.name or 'без имени')}" for n, x in enumerate(sellers[:40], 1)]
+        lines += [f"{n}. {escape((x.name or 'без имени')[:60])}" for n, x in enumerate(sellers[:40], 1)]
         lines.append("\n<i>Их объявления не приходят ни из одного отслеживания. ✅ — вернуть продавца.</i>")
     else:
         lines.append("Пусто. Чтобы добавить продавца: под объявлением «👎 Не то» → «🚷 Не показывать этого продавца».")

@@ -12,6 +12,7 @@ from ... import sites
 from ...db import repo
 from ...db.models import User
 from ...monitor.service import Monitor
+from ..cards import fit
 from ..keyboards import BTN_CANCEL, BTN_HELP, BTN_STATUS, main_menu
 
 router = Router(name="start")
@@ -125,4 +126,4 @@ async def cmd_status(message: Message, user: User, monitor: Monitor, is_admin: b
         lines.extend("   " + escape(x) for x in summary)
         if f.last_error:
             lines.append(f"Последняя ошибка: {escape(f.last_error[:200])}")
-    await message.answer("\n".join(lines))
+    await message.answer(fit(lines, more="…"))

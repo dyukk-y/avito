@@ -16,6 +16,7 @@ from aiogram.types import CallbackQuery, Message, TelegramObject
 
 from ..db import repo
 from ..runtime import Runtime
+from .keyboards import MENU_BUTTONS
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +61,12 @@ class AccessMiddleware(BaseMiddleware):
         data["invited"] = invited
         data["rt"] = rt
         if user.is_allowed or is_admin:
+            waiting = data.get("raw_state") or ""
+            if (waiting and not waiting.startswith("Wiz:") and isinstance(event, Message) and event.text
+                    and (event.text.startswith("/") or event.text in MENU_BUTTONS)):
+                # /cancel или «⚙️ Настройки» посреди ввода — это не текст рассылки и не название города
+                await data["state"].clear()
+                data["raw_state"] = None
             return await handler(event, data)
 
         if isinstance(event, CallbackQuery):

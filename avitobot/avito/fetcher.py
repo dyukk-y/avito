@@ -15,7 +15,7 @@ import logging
 import random
 import time
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .parser import BlockedError, detect_block
 
@@ -25,24 +25,22 @@ WAIT_SELECTOR = ('[data-marker="item"], [data-marker="item-view/title-info"], [d
                  '[data-ftid="bull_title"], h1')
 
 
+log = logging.getLogger(__name__)
+
+
 def site_key(url: str) -> str:
     host = (urlparse(url).hostname or "").lower()
     return "drom" if host == "drom.ru" or host.endswith(".drom.ru") else "avito"
 
-log = logging.getLogger(__name__)
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
 ]
-BASE_HEADERS = {
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.6,en;q=0.5",
-    "Cache-Control": "no-cache",
-    "Pragma": "no-cache",
-    "Upgrade-Insecure-Requests": "1",
-}
+# Остальные заголовки (и User-Agent) curl_cffi ставит сам — под ту версию Chrome, за которую себя выдаёт.
+# Свой User-Agent поверх них давал бы «Chrome 130 с заголовками Chrome 14x».
+BASE_HEADERS = {"Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.6,en;q=0.5"}
 
 
 # --------------------------------------------------------------- прокси
@@ -60,8 +58,7 @@ class ProxyState:
     def label(self) -> str:
         if not self.url:
             return "без прокси"
-        p = urlparse(self.url)
-        return f"{p.hostname}:{p.port}"
+        return self.url.rsplit("@", 1)[-1].split("://")[-1]                  # без логина и пароля
 
     @property
     def available(self) -> bool:
@@ -141,8 +138,7 @@ class HttpFetcher:
 
     async def fetch(self, url: str, proxy: str | None) -> FetchResult:
         sess = await self._session(proxy)
-        headers = dict(BASE_HEADERS, **{"User-Agent": random.choice(USER_AGENTS)})
-        resp = await sess.get(url, headers=headers)  # type: ignore[attr-defined]
+        resp = await sess.get(url, headers=BASE_HEADERS)  # type: ignore[attr-defined]
         return FetchResult(resp.text, resp.status_code, "http")
 
     async def reset(self, proxy: str | None) -> None:
@@ -156,6 +152,16 @@ class HttpFetcher:
     async def close(self) -> None:
         for proxy in list(self._sessions):
             await self.reset(proxy)
+
+
+def browser_proxy(proxy: str) -> dict[str, str]:
+    """Прокси в виде, который понимает Chromium: логин и пароль отдельно, без %-кодирования."""
+    p = urlparse(proxy)
+    scheme = {"socks5h": "socks5"}.get(p.scheme, p.scheme)
+    out = {"server": f"{scheme}://{p.hostname}:{p.port}"}
+    if p.username:
+        out.update(username=unquote(p.username), password=unquote(p.password or ""))
+    return out
 
 
 class BrowserFetcher:
@@ -201,9 +207,7 @@ class BrowserFetcher:
                             "user_agent": random.choice(USER_AGENTS),
                             "viewport": {"width": random.choice([1366, 1440, 1536, 1920]), "height": 900}}
         if proxy:
-            p = urlparse(proxy)
-            ctx_kwargs["proxy"] = {"server": f"{p.scheme}://{p.hostname}:{p.port}",
-                                   "username": p.username or "", "password": p.password or ""}
+            ctx_kwargs["proxy"] = browser_proxy(proxy)
         context = await browser.new_context(**ctx_kwargs)
         await context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
         try:
@@ -252,7 +256,7 @@ class Fetcher:
         self._cache: dict[str, tuple[float, str]] = {}
         self._gap_locks = {site: asyncio.Lock() for site in SITES}
         self._last_request = {site: 0.0 for site in SITES}
-        self._inflight: dict[str, asyncio.Future] = {}
+        self._inflight: dict[str, asyncio.Task[str]] = {}
         self.stats = {"requests": 0, "ok": 0, "blocked": 0, "errors": 0, "browser": 0, "cache": 0}
         self.last_error = ""
 
@@ -285,24 +289,24 @@ class Fetcher:
         if use_cache and cached and now - cached[0] < self.cache_ttl:
             self.stats["cache"] += 1
             return cached[1]
-        if url in self._inflight:
-            return await asyncio.shield(self._inflight[url])
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._inflight[url] = fut
+        task = self._inflight.get(url)
+        if task is None:
+            # отдельная задача: если тот, кто первым попросил страницу, устал ждать, остальные её всё равно получат
+            task = asyncio.create_task(self._load(url))
+            self._inflight[url] = task
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())   # чтобы не было «exception was never retrieved»
+        return await asyncio.shield(task)
+
+    async def _load(self, url: str) -> str:
         try:
             html = await self._get_uncached(url)
-            self._cache[url] = (time.monotonic(), html)
-            if len(self._cache) > 300:
-                for key, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:100]:
-                    self._cache.pop(key, None)
-            fut.set_result(html)
-            return html
-        except BaseException as exc:
-            fut.set_exception(exc)
-            fut.exception()  # чтобы не было «exception was never retrieved»
-            raise
         finally:
             self._inflight.pop(url, None)
+        self._cache[url] = (time.monotonic(), html)
+        if len(self._cache) > 300:
+            for key, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:100]:
+                self._cache.pop(key, None)
+        return html
 
     async def _get_uncached(self, url: str) -> str:
         site = site_key(url)
@@ -334,6 +338,12 @@ class Fetcher:
             if result.status == 404:
                 pool.report_ok(state)
                 raise LookupError("Страница не найдена (404) — объявление снято или ссылка неверна")
+            if result.status >= 500:                      # сбой сайта или прокси — не «пустая выдача»
+                self.stats["errors"] += 1
+                self.last_error = f"HTTP {result.status} ({state.label}, {result.via})"
+                pool.report_error(state, f"HTTP {result.status}")
+                last = ConnectionError(self.last_error)
+                continue
             reason = detect_block(result.html, result.status)
             if reason:
                 self.stats["blocked"] += 1
@@ -382,8 +392,14 @@ class Fetcher:
         reason = detect_block(result.html, result.status)
         if reason:
             return False, f"блокирует: {reason}"
+        if result.status >= 400:
+            return False, f"ответ HTTP {result.status}"
         return True, f"{ms} мс"
 
     async def close(self) -> None:
+        tasks = list(self._inflight.values())
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await self.http.close()
         await self.browser.close()

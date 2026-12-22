@@ -20,7 +20,7 @@ from ...db import repo
 from ...db.models import Search, User
 from ...monitor.filters import parse_price_range, parse_words
 from ...monitor.service import Monitor
-from ...prefs import junk_label, own_rules, search_spec, site_prefs
+from ...prefs import junk_label, own_rules, search_is_auto, search_spec, site_prefs
 from ...runtime import Runtime
 from .. import wizard_logic as W
 from ..callbacks import ItemCB, SearchCB
@@ -545,7 +545,11 @@ async def apply_price(s: Search, lo: int | None, hi: int | None) -> bool:
     fields: dict = {"min_price": lo, "max_price": hi}
     spec = W.from_json(s.spec)
     if spec:
+        renamed = W.auto_name({**spec, "pmin": s.min_price, "pmax": s.max_price}, s.name)
+        spec.pop("name", None)
         spec.update(pmin=lo, pmax=hi)
+        if renamed:
+            fields["name"] = W.default_name(spec)
         url = W.build_url(spec)
         fields["spec"] = json.dumps(spec, ensure_ascii=False)
         if url != s.url:
@@ -569,7 +573,7 @@ async def edit_value(message: Message, state: FSMContext, user: User, monitor: M
 
     if current == EditSearch.price.state:
         try:
-            lo, hi = parse_price_range(text)
+            lo, hi = parse_price_range(text, car=s.site == "drom" or search_is_auto(s))
         except ValueError:
             await message.answer("Не понял диапазон. Пример: <code>5000-20000</code>")
             return

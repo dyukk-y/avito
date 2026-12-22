@@ -1,5 +1,6 @@
 """Мастер создания отслеживания, владелец, приглашения, админка — всё через бота."""
 import json
+from datetime import datetime
 
 import pytest
 from aiogram.types import User
@@ -273,7 +274,9 @@ async def test_zero_config_owner_invite_and_admin_panel(db, bot, fake_session, f
     await repo.create_search(8, "x", "https://www.avito.ru/moskva", 300)
     await dp.feed_update(bot, cb_update("adm:ua:8"))
     assert not (await repo.get_user(8)).is_allowed
-    assert not (await repo.list_searches(8))[0].is_active
+    assert await repo.due_searches(datetime(2100, 1, 1)) == []
+    await dp.feed_update(bot, cb_update("adm:ua:8"))           # вернули доступ — отслеживание продолжается
+    assert [x.user_id for x in await repo.due_searches(datetime(2100, 1, 1))] == [8]
 
 
 def test_parse_proxy_lines():

@@ -87,6 +87,8 @@ MODELS: dict[str, list[tuple[str, str, str]]] = {
                ("Jimny", "jimny", "джимни"), ("Swift", "swift", "свифт")],
     "uaz": [("Патриот", "patriot", "patriot"), ("Буханка", "buhanka", "буханку"), ("Хантер", "hunter", "hunter"),
             ("Пикап", "pickup", "pickup")],
+    "jeep": [("Grand Cherokee", "grand_cherokee", "гранд чероки|гранд черокки"), ("Cherokee", "cherokee", "чероки|черокки"),
+             ("Wrangler", "wrangler", "вранглер"), ("Compass", "compass", "")],
     "gaz": [("ГАЗель", "gazel", "газель"), ("Соболь", "sobol", ""), ("31105 Волга", "31105_volga", "волга")],
 }
 # Слова, которые значат не только машину: без марки рядом не считаем их моделью («жук», «атлас», «калина»)
@@ -97,7 +99,8 @@ _AMBIGUOUS = {"жук", "акцент", "сид", "тройка", "пятерк�
               "а4", "а5", "а6", "x1", "x3", "x5", "x6", "х1", "х3", "х5", "х6", "k5", "к5", "i30", "i40", "s60", "v60", "xv",
               "sx4", "discovery", "defender", "explorer", "swift", "aqua", "нива", "меган", "transporter", "транспортер",
               "cs75", "веста", "гранта", "freed", "фрид", "эска", "круз", "corsa", "dargo", "hunter",
-              "хантер", "patriot", "патриот", "cobalt", "кобальт", "harrier", "харриер", "фиеста", "fiesta"}
+              "хантер", "patriot", "патриот", "cobalt", "кобальт", "harrier", "харриер", "фиеста", "fiesta",
+              "compass"}
 
 
 def _norm(text: str) -> str:
@@ -114,9 +117,43 @@ _TABLE: list[tuple[str, str, str, str]] = sorted(
      for alias in _aliases(name, slug, extra)), key=lambda x: -len(x[0]))
 
 
+_BMW = re.compile(r"(?<![\w-])([1-8])\s?[1-6]\d\s?(?:xd|xi|ld|li|is|d|i|e)?(?![\w-])")
+_MERC = re.compile(r"(?<![\w-])(gl[abcesk]?|cl[as]|ml|[abcegsабсегв])[\s-]?[1-6]\d{2}(?:d|e|amg)?(?![\w-])")
+_MERC_CLASS = {"а": "a", "б": "b", "в": "b", "с": "c", "е": "e", "г": "g", "ml": "m"}
+# Кузова, которыми называют машину вместо модели: «бмв е39», «мерседес w211»
+_CHASSIS: dict[str, dict[str, tuple[str, str]]] = {
+    "bmw": {code: model for codes, model in (
+        ("e30 e36 e46 e90 e91 e92 e93 f30 f31 g20", ("3-series", "3-Series")), ("e34 e39 e60 e61 f10 f11 g30", ("5-series", "5-Series")),
+        ("e38 e65 e66 f01 f02 g11 g12", ("7-series", "7-Series")), ("e53 e70 f15 g05", ("x5", "X5")), ("e83 f25 g01", ("x3", "X3")),
+    ) for code in codes.split()},
+    "mercedes-benz": {code: model for codes, model in (
+        ("w202 w203 w204 w205", ("c-class", "C-Class")), ("w124 w210 w211 w212 w213", ("e-class", "E-Class")),
+        ("w140 w220 w221 w222 w223", ("s-class", "S-Class")), ("w163 w164 w166", ("m-class", "M-Class")), ("w463", ("g-class", "G-Class")),
+    ) for code in codes.split()},
+}
+
+
+def _by_index(text: str, brand: str) -> tuple[str, str, str, str] | None:
+    """«bmw 520» и «бмв е39» — это 5-Series, «мерседес е200» — E-Class: на Дроме модель называется классом.
+    Последнее поле пустое: сам индекс в поиск не попал, и мастер честно покажет его в «не учёл»."""
+    t = _norm(text)
+    for word in t.translate(str.maketrans("ефгв", "efgw")).split():
+        if word in _CHASSIS.get(brand, {}):
+            return brand, *_CHASSIS[brand][word], ""
+    if brand == "bmw" and (m := _BMW.search(t)):
+        return brand, f"{m.group(1)}-series", f"{m.group(1)}-Series", ""
+    if brand == "mercedes-benz" and (m := _MERC.search(t)):
+        cls = _MERC_CLASS.get(m.group(1), m.group(1))
+        known = {name.lower(): slug for name, slug, _ in MODELS[brand]}
+        if cls in known:                                                        # GLE, GLC
+            return brand, known[cls], cls.upper(), ""
+        return brand, f"{cls}-class", f"{cls.upper()}-Class" if len(cls) == 1 else cls.upper(), ""
+    return None
+
+
 def find_model(text: str, brand: str = "") -> tuple[str, str, str, str] | None:
     """(марка, слаг, название, как написано в тексте) — самое длинное совпадение. Без марки — только однозначные слова."""
-    t = f" {_norm(text)} "
+    t = re.sub(r"(?<=[\w])-(?=класс|сери)", " ", f" {_norm(text)} ")          # «E-класс» = «E класс»
     for alias, b, slug, name in _TABLE:
         if brand and b != brand:
             continue
@@ -124,6 +161,8 @@ def find_model(text: str, brand: str = "") -> tuple[str, str, str, str] | None:
             continue
         if f" {alias} " in t:
             return b, slug, name, alias
+    if found := _by_index(text, brand):
+        return found
     if brand:           # опечатки и другое написание: «кемри», «хайландер»
         for word in _norm(text).split():
             ph = phonetic(word)

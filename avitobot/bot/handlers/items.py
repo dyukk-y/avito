@@ -398,6 +398,11 @@ async def analyze_link(message: Message, user: User, url: str, monitor: Monitor,
                          link_preview_options=NO_PREVIEW)
 
 
+@router.message(F.text.startswith("/"))
+async def unknown_command(message: Message) -> None:
+    await message.answer("Не знаю такой команды. Всё, что я умею, — в «❓ Помощь» или по кнопкам ниже 👇", reply_markup=main_menu())
+
+
 @router.message(F.text & ~F.text.in_(MENU_BUTTONS) & ~F.text.startswith("/"))
 @router.message(F.caption)
 async def any_text(message: Message, user: User, rt: Runtime, monitor: Monitor, settings: Settings,

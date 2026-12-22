@@ -131,5 +131,7 @@ async def test_user_blocked_bot_pauses_searches(db, bot, fake_session, fetcher, 
     await _check(monitor, sid)
     user = await repo.get_user(1)
     assert user.is_blocked_bot
-    assert not (await repo.get_search(sid)).is_active
     assert await repo.due_searches(datetime(2100, 1, 1)) == []
+    # разблокировал и написал боту — проверки продолжаются сами, включать каждое отслеживание заново не нужно
+    await repo.get_or_create_user(1, "u", "User", True)
+    assert [s.id for s in await repo.due_searches(datetime(2100, 1, 1))] == [sid]

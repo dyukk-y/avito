@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import time
+from urllib.parse import quote, unquote
 
 from .config import Settings
 from .db import repo
@@ -125,30 +127,40 @@ class Runtime:
         await repo.kv_set(key, str(value))
 
 
+_SCHEMES = {"http", "https", "socks5", "socks5h", "socks4"}
+_HOST_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]{1,}|localhost", re.I)
+
+
+def _proxy(line: str) -> str | None:
+    scheme, sep, rest = line.partition("://")
+    if not sep:
+        scheme, rest = "http", line
+    scheme, rest = scheme.lower(), rest.strip().rstrip("/")
+    auth, _, addr = rest.rpartition("@")
+    parts = addr.split(":")
+    if not auth and len(parts) == 4:
+        if parts[1].isdigit():                       # host:port:user:pass
+            auth, parts = f"{parts[2]}:{parts[3]}", parts[:2]
+        elif parts[3].isdigit():                     # user:pass:host:port
+            auth, parts = f"{parts[0]}:{parts[1]}", parts[2:]
+    if scheme not in _SCHEMES or len(parts) != 2 or not _HOST_RE.fullmatch(parts[0]):
+        return None
+    if not parts[1].isdigit() or not 0 < int(parts[1]) < 65536:
+        return None
+    if auth:
+        user, _, password = auth.partition(":")
+        auth = f"{quote(unquote(user), safe='')}:{quote(unquote(password), safe='')}@"
+    return f"{scheme}://{auth}{parts[0]}:{parts[1]}"
+
+
 def parse_proxy_lines(text: str) -> tuple[list[str], list[str]]:
     """Понимает любые популярные форматы прокси. Возвращает (распознанные, ошибочные)."""
     ok, bad = [], []
-    for raw in text.replace(",", "\n").replace(";", "\n").splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if "://" in line:
-            scheme, rest = line.split("://", 1)
-            if scheme.lower() not in {"http", "https", "socks5", "socks5h", "socks4"}:
+    for line in re.split(r"[,;\s]+", text):
+        if line:
+            proxy = _proxy(line)
+            if proxy:
+                ok.append(proxy)
+            else:
                 bad.append(line)
-                continue
-            ok.append(f"{scheme.lower()}://{rest}")
-            continue
-        if "@" in line:  # user:pass@host:port
-            ok.append(f"http://{line}")
-            continue
-        parts = line.split(":")
-        if len(parts) == 2 and parts[1].isdigit():  # host:port
-            ok.append(f"http://{line}")
-        elif len(parts) == 4 and parts[1].isdigit():  # host:port:user:pass
-            ok.append(f"http://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}")
-        elif len(parts) == 4 and parts[3].isdigit():  # user:pass:host:port
-            ok.append(f"http://{parts[0]}:{parts[1]}@{parts[2]}:{parts[3]}")
-        else:
-            bad.append(line)
     return ok, bad

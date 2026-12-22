@@ -13,6 +13,7 @@ from avitobot.analysis.text import analyze
 from avitobot.avito.parser import Listing
 from avitobot.bot import quick
 from avitobot.db.models import Search, User
+from avitobot.money import parse_range, short_money
 from avitobot.monitor.filters import parse_words, passes
 
 from .fixtures import DROM_ITEM_PAGE, ITEM_PAGE
@@ -142,6 +143,27 @@ def test_page_urls():
     ("кия рио до 1.2 млн на авито казань", {"site": "avito", "cat": "avtomobili", "query": "Kia Rio", "city": "kazan",
                                             "pmax": 1_200_000}),
     ("ваз 2107 до 100000", {"brand": "lada", "model": "2107", "pmin": None, "pmax": 100_000}),
+    ("айфон 13 про макс 256 до 60к", {"query": "айфон 13 про макс 256", "pmax": 60_000}),
+    ("айфон 13 максимум 50000", {"query": "айфон 13", "pmax": 50_000}),
+    ("солярис 2017 до 800 тысяч", {"model": "solaris", "pmax": 800_000, "car": {"year_min": 2017, "year_max": 2017}, "_tail": ""}),
+    ("электромобиль nissan leaf до 1.5 млн", {"brand": "nissan", "model": "leaf", "car": {"fuel": ["electro"]}}),
+    ("bmw 520 до 1 млн", {"brand": "bmw", "model": "5-series", "_tail": "520"}),
+    ("бмв е39", {"brand": "bmw", "model": "5-series", "_tail": "е39"}),
+    ("мерседес е200", {"brand": "mercedes-benz", "model": "e-class"}),
+    ("мерседес с180 на авито", {"site": "avito", "query": "Mercedes-Benz C-класс"}),
+    ("тесла модель y", {"site": "avito"}), ("tesla model y", {"site": "drom", "brand": "tesla", "model": "model_y"}),
+    ("джип тойота", {"site": "drom", "brand": "toyota", "model": "", "_tail": "джип"}),
+    ("кроссовер до 2 млн", {"site": "drom", "pmax": 2_000_000}),
+    ("солярис до 900 механика", {"model": "solaris", "pmax": 900_000}), ("volvo xc90 до 2.5", {"model": "xc90", "pmax": 2_500_000}),
+    ("skoda octavia a7 1.8", {"model": "octavia", "_tail": "a7 1.8", "pmax": None}),
+    ("macbook air m2 до 80 тыщ", {"query": "macbook air m2", "pmax": 80_000}),
+    # «машина», «автомат», «робот», «дизельный» — не только про автомобили
+    ("робот пылесос xiaomi до 15к", {"site": "avito", "query": "робот пылесос xiaomi", "cat": "bytovaya_tehnika", "pmax": 15_000}),
+    ("стиральная машина автомат lg до 15к", {"site": "avito", "query": "стиральная машина автомат lg", "cat": "bytovaya_tehnika"}),
+    ("генератор дизельный", {"site": "avito", "query": "генератор дизельный"}),
+    ("прицеп для авто", {"site": "avito", "query": "прицеп для авто"}),
+    ("машина на пульте", {"site": "avito", "query": "машина на пульте"}),
+    ("шкаф купе", {"site": "avito", "query": "шкаф купе", "cat": "mebel_i_interer"}),
 ])
 def test_quick_phrase(text, expected):
     d = quick.parse(text)
@@ -171,3 +193,37 @@ def test_cities(text, slug, region):
 def test_city_is_not_seen_in_ordinary_words():
     for text in ("диван от владимира", "нижний ящик комода", "ростовая кукла", "велосипед stels"):
         assert geo.find_city(text) is None
+
+
+# ------------------------------------------------------------------ 💰 цена словами
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("до 50 000 р", (None, 50_000)), ("50 тысяч", (None, 50_000)), ("до 50000 рублей", (None, 50_000)), ("до 900 тыс.", (None, 900_000)),
+    ("40-50к", (40_000, 50_000)), ("от 40 до 50к", (40_000, 50_000)), ("5000 — 9000", (5_000, 9_000)),
+    ("50 000 - 70 000 ₽", (50_000, 70_000)),
+    ("1.2-1.5 млн", (1_200_000, 1_500_000)), ("до 1,5 млн", (None, 1_500_000)), ("до миллиона", (None, 1_000_000)),
+    ("полтора миллиона", (None, 1_500_000)), ("5.000", (None, 5_000)), ("1.250 млн", (None, 1_250_000)), ("до 900т", (None, 900_000)),
+    ("от 10 тыс", (10_000, None)), ("не дороже 5000", (None, 5_000)), ("цена до 30к", (None, 30_000)),
+    ("нет", (None, None)), ("0", (None, None)),
+])
+def test_price_in_words(text, expected):
+    assert parse_range(text) == expected
+
+
+@pytest.mark.parametrize("text", ["дорого", "до", "iphone 13", "2 яблока", "", "99999999999999"])
+def test_unclear_price_is_an_error(text):
+    with pytest.raises(ValueError):
+        parse_range(text)
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("до 900", (None, 900_000)), ("до 2.5", (None, 2_500_000)), ("1-2,5", (1_000_000, 2_500_000)), ("500-900", (500_000, 900_000)),
+    ("от 1.5 до 2 млн", (1_500_000, 2_000_000)), ("800-1200", (800_000, 1_200_000)), ("150000", (None, 150_000)), ("900 руб", (None, 900)),
+])
+def test_car_price_without_unit(text, expected):
+    assert parse_range(text, car=True) == expected
+
+
+def test_short_money_keeps_the_meaning():
+    assert [short_money(v) for v in (999, 1500, 45_000, 1_250_000, 2_000_000, 150_000_000)] \
+        == ["999", "1.5 тыс", "45 тыс", "1.25 млн", "2 млн", "150 млн"]
