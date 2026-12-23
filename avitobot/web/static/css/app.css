@@ -301,6 +301,16 @@ button.wide.photo { display: grid; border-radius: 0; }
 .dots li { position: relative; padding-left: 16px; margin-top: 6px; }
 .dots li::before { content: ""; position: absolute; left: 2px; top: .62em; width: 5px; height: 5px; border-radius: 50%; background: var(--mute); }
 
+/* совет бота: поправка и что она даст — одной строкой, которую можно нажать */
+.advice > p { margin-bottom: 14px; }
+.fixes { display: grid; gap: 8px; margin-bottom: 6px; }
+.fix { display: flex; align-items: center; justify-content: space-between; gap: 6px 14px; flex-wrap: wrap; min-height: 52px; padding: 10px 14px; border-radius: 10px;
+  background: var(--soft); font-weight: 600; }
+.fix b { color: var(--good); font-weight: 600; }
+.fix:active { background: var(--press); }
+.fix:disabled { opacity: .55; }
+.has-tip { font-weight: 600; }
+
 /* свёрнутые разделы формы: видно, что выбрано, не раскрывая */
 details.part { padding-top: 0; padding-bottom: 0; margin-bottom: 1px; }
 details.part:last-child, details.part:has(+ :not(details)) { margin-bottom: 8px; }

@@ -10,6 +10,7 @@ import logging
 import re
 from collections import deque
 from html.parser import HTMLParser
+from types import SimpleNamespace
 
 import pytest
 from aiogram.fsm.storage.base import StorageKey
@@ -102,6 +103,9 @@ class CrawlFetcher:
         self.mode = "fake"
         self.stats = {"requests": 0, "ok": 0, "blocked": 0, "errors": 0, "browser": 0, "cache": 0}
         self.last_error = ""
+        self.last: dict = {}
+        self.roomy = True
+        self.browser = SimpleNamespace(available=None)
         self.round = 0
 
         class _Pool:

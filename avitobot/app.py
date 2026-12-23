@@ -10,13 +10,14 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BotCommand, ErrorEvent
+from aiogram.types import BotCommand, ErrorEvent, InlineKeyboardMarkup
 
 from .avito.fetcher import Fetcher
-from .bot.handlers import build_router
+from .bot.handlers import admin, build_router
 from .bot.middlewares import AccessMiddleware
 from .config import Settings, settings
 from .db.session import close_db, init_db
+from .doctor import trouble_text
 from .monitor.service import Monitor
 from .runtime import Runtime
 from .vault import Vault
@@ -94,6 +95,13 @@ async def _connect(bot: Bot):
             delay = min(delay * 2, 120)
 
 
+async def tell_owner(bot: Bot, rt: Runtime, site: str, what: str) -> None:
+    """Сайт, похоже, поменял страницу: говорит об этом владельцу и сразу даёт кнопку самопроверки."""
+    if rt.home_chat:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[admin.button("🩺 Самопроверка", "doctor")]])
+        await bot.send_message(rt.home_chat, trouble_text(site, what), reply_markup=kb)
+
+
 async def run(cfg: Settings = settings) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("aiogram.event").setLevel(logging.WARNING)
@@ -114,6 +122,7 @@ async def run(cfg: Settings = settings) -> None:
     rt.on_proxies_changed = fetcher.set_proxies
     rt.on_mode_changed = fetcher.set_mode
     monitor = Monitor(bot, fetcher, cfg)
+    monitor.on_trouble = lambda site, what: tell_owner(bot, rt, site, what)
     vault = Vault(bot, rt, monitor)
     rt.on_owner = vault.owner_claimed
     dp = build_dispatcher(cfg, monitor, rt, vault)

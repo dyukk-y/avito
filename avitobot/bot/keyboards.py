@@ -3,6 +3,7 @@ from __future__ import annotations
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from ..advice import Advice, current
 from ..db.models import Search, User
 from ..prefs import SOUNDS, sound_of
 from .callbacks import AdmCB, JunkCB, SearchCB, SellerCB, SetCB, SiteCB
@@ -65,6 +66,8 @@ def search_card(s: Search) -> InlineKeyboardMarkup:
         return InlineKeyboardButton(text=text, callback_data=SearchCB(action=action, id=s.id).pack())
 
     kb = InlineKeyboardBuilder()
+    for n, fix in enumerate(advice.fixes if (advice := current(s)) else []):
+        kb.row(InlineKeyboardButton(text=f"✨ {fix.text}", callback_data=SearchCB(action="adv", id=s.id, v=n).pack()))
     kb.row(b("⏸ Пауза" if s.is_active else "▶️ Запустить", "toggle"), b("🔄 Проверить сейчас", "check"))
     kb.row(b("🏆 Лучшее сейчас", "best"), b("📋 Последние", "last"))
     kb.row(b("🎛 Фильтры ›", "filters"), b("🧩 Параметры", "params"))
@@ -72,6 +75,19 @@ def search_card(s: Search) -> InlineKeyboardMarkup:
     kb.row(b(f"⏱ {fmt_interval(s.interval)}", "interval"), b(SOUNDS[sound_of(s.silent, s.loud_good)], "silent"))
     kb.row(b("✏️ Название", "rename"), b("📄 Копия", "dup"), InlineKeyboardButton(text="🌐 На сайте", url=s.url))
     kb.row(b("⬅️ Все отслеживания", "list"), b("🗑 Удалить", "del"))
+    return kb.as_markup()
+
+
+def advice_kb(search_id: int, advice: Advice) -> InlineKeyboardMarkup:
+    """Совет: поправки кнопками и два способа отказаться."""
+    def b(text: str, action: str, v: int = 0) -> InlineKeyboardButton:
+        return InlineKeyboardButton(text=text, callback_data=SearchCB(action=action, id=search_id, v=v).pack())
+
+    kb = InlineKeyboardBuilder()
+    for n, fix in enumerate(advice.fixes):
+        kb.row(b(f"✨ {fix.text}", "adv", n))
+    kb.row(b("🗑 Что отсеяно", "skipped"), b("Оставить как есть", "advno"))
+    kb.row(b("Не советовать про это", "advoff"))
     return kb.as_markup()
 
 

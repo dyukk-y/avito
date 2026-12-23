@@ -77,6 +77,7 @@ class Search(Base):
     checks: Mapped[int] = mapped_column(Integer, default=0)
     found: Mapped[int] = mapped_column(Integer, default=0)
     last_count: Mapped[int] = mapped_column(Integer, default=0)
+    advice: Mapped[str] = mapped_column(Text, default="")              # 💡 последний совет (JSON, см. advisor.py)
 
     user: Mapped[User] = relationship(back_populates="searches")
 

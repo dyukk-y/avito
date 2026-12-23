@@ -10,7 +10,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from ... import sites
+from ... import advice, sites
 from ...actions import apply_price, can_exact, csv_name, draft_of, export_csv, merge_words, profile_junk, set_exact, set_running
 from ...analysis import junk as J
 from ...analysis.price import compute_stats
@@ -85,6 +85,8 @@ def search_text(s: Search) -> str:
     lines.append(f"🆕 Прислано новых: <b>{s.found}</b>")
     if s.last_error:
         lines.append(f"⚠️ {escape(s.last_error[:200])}")
+    if tip := advice.current(s):
+        lines.append(f"\n💡 <b>{escape(tip.title)}</b>\n{escape(tip.text)}")
     return "\n".join(lines)
 
 

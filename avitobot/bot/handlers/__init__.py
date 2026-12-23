@@ -1,8 +1,8 @@
 from aiogram import Router
 
-from . import admin, favorites, home, items, profiles, safety, searches, settings, start, wizard
+from . import admin, advice, favorites, home, items, profiles, safety, searches, settings, start, wizard
 
-ROUTERS = (admin.router, start.router, home.router, wizard.router, settings.router, profiles.router, searches.router,
+ROUTERS = (admin.router, start.router, home.router, wizard.router, settings.router, profiles.router, advice.router, searches.router,
            favorites.router, safety.router, items.router)
 
 

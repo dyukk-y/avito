@@ -9,9 +9,9 @@ ENV PYTHONUNBUFFERED=1 \
     TZ=Europe/Moscow
 
 # Chromium — запасной способ загрузки, если Авито блокирует быстрые запросы.
-# Системный пакет Debian: не нужно скачивать браузер Playwright.
+# Системный пакет Debian: не нужно скачивать браузер Playwright. libatomic1 нужна его Node.js, в slim-образе её нет.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends chromium fonts-dejavu-core ca-certificates tzdata \
+    && apt-get install -y --no-install-recommends chromium libatomic1 fonts-dejavu-core ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -21,7 +21,10 @@ RUN pip install -r requirements.txt
 COPY . .
 # /app/data — постоянный каталог (база SQLite). Подключите его как том, чтобы поиски переживали обновления.
 RUN mkdir -p /app/data && chmod 777 /app/data \
+    && python -m compileall -q avitobot main.py \
     && python -c "import avitobot.app; print('import ok')"
+# Запасной браузер проверяем сразу. Не запустился — сборку не роняем: бот работает и на быстрых запросах.
+RUN python -m avitobot.doctor || echo "ВНИМАНИЕ: запасной браузер не запустился, бот будет работать без него"
 
 VOLUME ["/app/data"]
 # Приложение: сервер включается, если хостинг задал PORT или DOMAIN

@@ -13,9 +13,18 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from ... import doctor
 from ...db import repo
 from ...db.session import backup as backup_db
 from ...monitor.service import Monitor
@@ -41,8 +50,11 @@ class AdminForm(StatesGroup):
     broadcast = State()
 
 
-def _b(text: str, action: str, v: str | int = "") -> InlineKeyboardButton:
+def button(text: str, action: str, v: str | int = "") -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, callback_data=AdmCB(action=action, v=str(v)).pack())
+
+
+_b = button
 
 
 async def home_view(rt: Runtime, monitor: Monitor) -> tuple[str, InlineKeyboardMarkup]:
@@ -66,7 +78,7 @@ async def home_view(rt: Runtime, monitor: Monitor) -> tuple[str, InlineKeyboardM
     kb.row(_b(f"⏱ Мин. интервал: {fmt_interval(rt.min_interval)}", "minint"),
            _b(f"🔢 Лимит: {rt.max_searches}", "maxs"))
     kb.row(_b("📢 Рассылка всем", "bc"), _b("💾 Копия бота", "vault"))
-    kb.row(_b("🔄 Обновить", "home"))
+    kb.row(_b("🩺 Самопроверка", "doctor"), _b("🔄 Обновить", "home"))
     return "\n".join(lines), kb.as_markup()
 
 
@@ -155,6 +167,71 @@ async def _vault_action(cb: CallbackQuery, a: str, vault: Vault, rt: Runtime) ->
     await cb.answer(note)
 
 
+# --------------------------------------------------------------- 🩺 самопроверка
+
+_dossier: dict[int, tuple[datetime, bytes]] = {}          # человек → последняя проверка: архив собираем сразу, шлём по кнопке
+_examining: set[int] = set()
+
+
+async def _doctor(cb: CallbackQuery, a: str, rt: Runtime, monitor: Monitor, vault: Vault) -> None:
+    uid = cb.from_user.id
+    if a == "docfile":
+        at, data = _dossier.get(uid, (datetime.min, b""))
+        if not data:
+            await cb.answer("Файл устарел. Запустите самопроверку ещё раз", show_alert=True)
+            return
+        await cb.answer("📄 Отправляю…")
+        await cb.bot.send_document(
+            uid, BufferedInputFile(data, f"samoproverka-{at:%d-%m-%H-%M}.zip"),
+            caption="📄 Отчёт и страницы, которые я увидел. Токена, прокси и адреса сервера внутри нет.\n\n"
+                    "Этот файл можно отдать тому, кто поддерживает бота: по нему видно, что поменялось на сайте.")
+        return
+    if uid in _examining:
+        await cb.answer("Уже проверяю, это займёт до минуты")
+        return
+    _examining.add(uid)
+    try:
+        await cb.answer()
+        note = await cb.bot.send_message(uid, "🩺 Открываю Авито и Дром так же, как при обычной проверке. Займёт до минуты…")
+        checks = await doctor.run(await repo.get_user(uid), monitor.fetcher)
+        text = doctor.report(checks, len(rt.proxies), await _surroundings(rt, monitor, vault))
+        data = await asyncio.to_thread(doctor.dossier, checks, text, [rt.settings.BOT_TOKEN, *rt.proxies, *map(_host, rt.proxies)])
+        _dossier.clear()                                          # храним только последний: страницы большие
+        _dossier[uid] = (datetime.now(rt.settings.tz), data)
+        kb = InlineKeyboardBuilder()
+        kb.row(_b("📄 Файл с подробностями", "docfile"))
+        kb.row(_b("🔄 Проверить ещё раз", "doctor"), _b("⬅️ Назад", "home"))
+        await cb.bot.edit_message_text(text, chat_id=uid, message_id=note.message_id, reply_markup=kb.as_markup(),
+                                       link_preview_options=NO_PREVIEW)
+    finally:
+        _examining.discard(uid)
+
+
+def _host(proxy: str) -> str:
+    return proxy.rsplit("@", 1)[-1].split("://")[-1]
+
+
+async def _surroundings(rt: Runtime, monitor: Monitor, vault: Vault) -> list[str]:
+    """То, без чего бот работает хуже: приложение, копия, запасной браузер."""
+    out = []
+    if rt.settings.app_url:
+        from ...web.server import probe
+        out.append("📱 " + await probe(rt.settings.app_url, rt.settings.port))
+    else:
+        out.append("📱 Приложение не включено. Как включить: /app")
+    st = await vault.state()
+    if vault.supported:
+        at = datetime.fromtimestamp(st["at"], timezone.utc).replace(tzinfo=None) if st.get("at") else None
+        out.append("💾 " + ("⚠️ Автокопия выключена: сотрёт хостинг данные — восстановить будет не из чего" if st.get("off") else
+                            f"✅ Копия от {vault.local(at)}" if at else "Копии пока нет: появится, когда будет что сохранять"))
+    f = monitor.fetcher
+    if not f.roomy:
+        out.append("🌍 Запасной браузер выключен: на этом тарифе мало памяти. Если сайт не пускает — поможет только прокси")
+    elif f.browser.available is False:
+        out.append("🌍 Запасной браузер не установлен. Это нормально, пока сайты пускают и без него")
+    return out
+
+
 def _may_restore(user_id: int, rt: Runtime) -> bool:
     return user_id == rt.owner_id or user_id in rt.settings.admin_ids
 
@@ -201,6 +278,9 @@ async def cb_admin(cb: CallbackQuery, callback_data: AdmCB, is_admin: bool, rt: 
     if a == "backup":
         await _send_backup(cb)
         return
+    if a in {"doctor", "docfile"}:
+        await _doctor(cb, a, rt, monitor, vault)
+        return
     if a in {"vault", "vsave", "vauto", "vrest", "vno"}:
         await _vault_action(cb, a, vault, rt)
         return
@@ -208,8 +288,9 @@ async def cb_admin(cb: CallbackQuery, callback_data: AdmCB, is_admin: bool, rt: 
         await rt.revoke_invites()
         note = "Все неиспользованные приглашения отозваны"
     elif a == "mode":
-        await rt.set_fetch_mode(MODES[(MODES.index(rt.fetch_mode) + 1) % len(MODES)] if rt.fetch_mode in MODES else "auto")
-        note = MODE_TITLES[rt.fetch_mode]
+        modes = MODES if monitor.fetcher.roomy else MODES[:2]          # на маленьком тарифе браузеру не хватит памяти
+        await rt.set_fetch_mode(modes[(modes.index(rt.fetch_mode) + 1) % len(modes)] if rt.fetch_mode in modes else "auto")
+        note = MODE_TITLES[rt.fetch_mode] if monitor.fetcher.roomy else "Режим сменил. Браузер недоступен: на тарифе мало памяти"
     elif a == "minint":
         cur = rt.min_interval
         await rt.set_limit("min_interval", MIN_INTERVALS[(MIN_INTERVALS.index(cur) + 1) % len(MIN_INTERVALS)]

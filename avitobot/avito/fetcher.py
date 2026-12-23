@@ -15,6 +15,7 @@ import logging
 import random
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from .parser import BlockedError, detect_block
@@ -26,6 +27,18 @@ WAIT_SELECTOR = ('[data-marker="item"], [data-marker="item-view/title-info"], [d
 
 
 log = logging.getLogger(__name__)
+BROWSER_NEEDS = 700 << 20            # с меньшей памятью Chromium на настоящей странице уронил бы весь контейнер
+
+
+def memory_limit() -> int | None:
+    """Сколько памяти дал хостинг (cgroup v2 или v1). None — ограничения нет или его не видно."""
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            value = int(Path(path).read_text().strip())
+        except (OSError, ValueError):                    # нет файла или «max»
+            continue
+        return value if value < 1 << 50 else None
+    return None
 
 
 def site_key(url: str) -> str:
@@ -251,6 +264,8 @@ class Fetcher:
         self.pools = {site: ProxyPool.from_list(proxies) for site in SITES}
         self.http = HttpFetcher()
         self.browser = BrowserFetcher(chromium_path, headless)
+        limit = memory_limit()
+        self.roomy = limit is None or limit >= BROWSER_NEEDS      # хватит ли памяти на запасной браузер
         self.request_gap = request_gap
         self.cache_ttl = cache_ttl
         self._cache: dict[str, tuple[float, str]] = {}
@@ -259,6 +274,7 @@ class Fetcher:
         self._inflight: dict[str, asyncio.Task[str]] = {}
         self.stats = {"requests": 0, "ok": 0, "blocked": 0, "errors": 0, "browser": 0, "cache": 0}
         self.last_error = ""
+        self.last: dict[str, tuple[str, float]] = {}      # площадка → чем и за сколько секунд открылась последняя страница
 
     @property
     def pool(self) -> ProxyPool:
@@ -317,9 +333,10 @@ class Fetcher:
         for attempt in range(attempts):
             state = pool.acquire()
             use_browser = self.mode == "browser" or (
-                self.mode == "auto" and attempt > 0 and self.browser.available is not False)
+                self.mode == "auto" and attempt > 0 and self.roomy and self.browser.available is not False)
             await self._wait_gap(site)
             self.stats["requests"] += 1
+            started = time.monotonic()
             try:
                 if use_browser:
                     self.stats["browser"] += 1
@@ -355,6 +372,7 @@ class Fetcher:
                 continue
             pool.report_ok(state)
             self.stats["ok"] += 1
+            self.last[site] = (result.via, time.monotonic() - started)
             return result.html
         if isinstance(last, BlockedError):
             raise last

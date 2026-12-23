@@ -5,7 +5,7 @@ import asyncio
 import logging
 import random
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from aiogram import Bot
 from aiogram.exceptions import (
@@ -29,6 +29,7 @@ from ..config import Settings
 from ..db import repo
 from ..db.models import Favorite, Item, Pending, Search, User
 from ..deals import ACTIVE, stage_label
+from ..doctor import Watch
 from ..prefs import dump_rules, search_query, search_rules
 from ..shelf import Shelf
 from .judge import JUNK_MARK, NO_WORDS, PRICE_REASONS, Judge, Verdict, merge_full
@@ -41,6 +42,7 @@ DEEP_LIMIT = {"avito": 4, "drom": 8}        # сколько объявлени�
 DEEP_PAUSE = timedelta(minutes=30)          # сайт ограничил доступ — временно обходимся карточками
 FAVORITE_EVERY = timedelta(hours=6)
 STOP_AFTER_404 = 3
+ADVICE_HOURS = (12, 20)                     # советы — не новости, ночью и утром с ними не лезем
 TG_DOWN = timedelta(minutes=1)              # Telegram не отвечает — столько не ждём его на каждой карточке, а копим очередь
 FLOOD = 8                                   # столько «новых» сразу после пустой выдачи — это вся выдача, а не новинки
 EMPTY_PAGE = "сайт отдал страницу без объявлений — возможно, просил подтвердить, что вы не робот"
@@ -86,6 +88,9 @@ class Monitor:
         self._minute_task: asyncio.Task | None = None
         self._tg_down_until: datetime | None = None
         self.shelf = Shelf(settings)
+        self.watch = Watch()
+        self._advised: dict[int, date] = {}
+        self.on_trouble = None               # колбэк (площадка, что не так): сайт, похоже, поменял страницу
 
     # ------------------------------------------------------------ жизненный цикл
 
@@ -147,7 +152,7 @@ class Monitor:
 
     async def _minute_jobs(self) -> None:
         """Раз в минуту: отложенные уведомления, сводка дня, избранное. Сбой одного не мешает остальным."""
-        for job in (self.send_reminders, self.flush_pending, self.send_digests):
+        for job in (self.send_reminders, self.flush_pending, self.send_digests, self.send_advice):
             try:
                 await job()
             except Exception:
@@ -224,6 +229,8 @@ class Monitor:
 
         # пустая выдача бывает и на законных основаниях, но если сайт об этом не говорит — покажем в статусе
         warning = "" if listings or sites.says_empty(html) else EMPTY_PAGE
+        if (trouble := self.watch.note(site, listings, blank=bool(warning))) and self.on_trouble:
+            self._spawn(self.on_trouble(site, trouble))
         if warning:
             log.info("Поиск %s: карточек не найдено (размер страницы %d)", search.id, len(html))
         user = await repo.get_user(search.user_id)
@@ -735,6 +742,25 @@ class Monitor:
             except Exception as exc:                     # сбой у одного — не повод оставить без сводки остальных
                 log.warning("Сводка дня пользователю %s не доставлена (%s) — повторю позже", user.id, exc)
                 await repo.update_user(user.id, digest_last=user.digest_last)
+
+    # ------------------------------------------------------------ советы
+
+    async def send_advice(self) -> None:
+        """💡 Раз в день, днём: отслеживание молчит или заваливает — предложить поправку."""
+        from .. import advisor
+        from ..bot.keyboards import advice_kb
+        now = self.now_local()
+        if not ADVICE_HOURS[0] <= now.hour < ADVICE_HOURS[1]:
+            return
+        for user in await repo.users_awake():
+            if self._advised.get(user.id) == now.date() or in_quiet(now.hour, user.quiet_from, user.quiet_to):
+                continue
+            self._advised[user.id] = now.date()
+            found = await advisor.for_user(user, self.settings)
+            if found:
+                s, advice = found
+                await self._send_text(user.id, f"💡 <b>«{_esc(s.name)}»: {_esc(advice.title[0].lower() + advice.title[1:])}</b>\n"
+                                               f"{_esc(advice.text)}", advice_kb(s.id, advice), silent=True)
 
     # ------------------------------------------------------------ избранное: цена и снятие с публикации
 

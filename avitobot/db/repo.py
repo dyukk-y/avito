@@ -636,6 +636,20 @@ async def items_since(search_id: int, since: datetime, notified: bool = True) ->
                                                        Item.notified.is_(notified)).order_by(Item.id.desc())))
 
 
+async def items_seen(search_id: int, since: datetime) -> list[Item]:
+    """Всё, что появилось с этого времени, — и присланное, и отсеянное."""
+    async with session() as s:
+        return list(await s.scalars(select(Item).where(Item.search_id == search_id, Item.first_seen >= since, _in_scope(search_id))
+                                    .order_by(Item.id.desc())))
+
+
+async def users_awake() -> list[User]:
+    """Люди с доступом, у которых есть работающие отслеживания."""
+    async with session() as s:
+        return list(await s.scalars(select(User).where(User.is_allowed.is_(True), User.is_blocked_bot.is_(False), User.id.in_(
+            select(Search.user_id).where(Search.is_active.is_(True), Search.kind == "search")))))
+
+
 async def recent_items(search_id: int, limit: int = 400) -> list[Item]:
     """Объявления отслеживания для ленты: свежие — первыми."""
     async with session() as s:

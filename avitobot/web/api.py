@@ -16,7 +16,7 @@ from aiogram.types import BufferedInputFile
 from aiohttp import web
 
 from .. import actions as A
-from .. import geo, sites
+from .. import advice, advisor, geo, sites
 from .. import prefs as P
 from ..analysis import junk as J
 from ..analysis.bargain import bargain
@@ -476,7 +476,7 @@ async def search_json(s: Search, user: User, ctx: Ctx) -> dict:
         "checking": ctx.monitor.is_checking(s.id), "error": s.last_error if s.error_streak else "", "count": len(now),
         "passed": sum(1 for c in now if c.ok), "fresh": sum(1 for c in cards if c.ok and c.new and c.first_seen >= day),
         "median": days[-1].median if days else None, "trend": [d.median for d in days],
-        "about": W.price_label(s.min_price, s.max_price) if s.min_price or s.max_price else "",
+        "about": W.price_label(s.min_price, s.max_price) if s.min_price or s.max_price else "", "tip": advice.current(s) is not None,
     }
 
 
@@ -506,7 +506,13 @@ async def search_full(s: Search, user: User, ctx: Ctx) -> dict:
             "checks": s.checks, "rules": sorted(P.search_rules(s, user, ctx.rt.settings)),
             "days": [[d.day, d.median, d.low, d.high, d.count] for d in await repo.market_days(s.id, 60)],
             "prices": prices, "stats": _stats(stats), "new_days": await repo.new_per_day(s.id, 14),
-            "reasons": sorted(reasons.items(), key=lambda x: -x[1]), "top": [card_json(c, favs) for c in top]}
+            "reasons": sorted(reasons.items(), key=lambda x: -x[1]), "top": [card_json(c, favs) for c in top],
+            "advice": advice_json(s)}
+
+
+def advice_json(s: Search) -> dict | None:
+    a = advice.current(s)
+    return {"title": a.title, "text": a.text, "fixes": [{"label": f.label, "effect": f.effect} for f in a.fixes]} if a else None
 
 
 def _stats(s) -> dict | None:
@@ -554,6 +560,24 @@ async def search_edit(r: web.Request) -> web.Response:
         changed = await A.update_from_draft(s, F.clean_draft(data["draft"], ctx.rt.min_interval, A.draft_of(s)))
     fresh = await repo.get_search(s.id, user.id)
     return ok({**await search_full(fresh or s, user, ctx), "changed": changed})
+
+
+@routes.post("/api/searches/{id:\\d+}/advice")
+async def search_advice(r: web.Request) -> web.Response:
+    """💡 Принять поправку (номер), вернуть как было, отложить или больше не советовать."""
+    s, user, ctx, do = await _search(r), _user(r), _ctx(r), (await body(r)).get("do")
+    if isinstance(do, int) and not isinstance(do, bool):
+        done = await advisor.apply(s, do, user, ctx.monitor) is not None
+    elif do == "undo":
+        done = await advisor.undo(s, ctx.monitor)
+    elif do in ("later", "never"):
+        await advisor.dismiss(s, forever=do == "never")
+        done = True
+    else:
+        raise F.Bad("Не понял, что сделать с советом")
+    if not done:
+        raise Fail(409, "Фильтры с тех пор поменялись, совет устарел. Обновите экран")
+    return ok(await search_full(await repo.get_search(s.id, user.id) or s, user, ctx))
 
 
 @routes.delete("/api/searches/{id:\\d+}")

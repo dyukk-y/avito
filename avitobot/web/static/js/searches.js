@@ -31,6 +31,7 @@ views.searches = () => {
   const draw = () => {
     fill(list, store.searches.map((s) => h("div", { class: "watch" }, h("button", { class: "open", "aria-label": `Открыть «${s.name}»`, onclick: () => go("search", { id: s.id }) }),
       h("div", null, h("b", null, s.name, " "), siteTag(s), status(s),
+        s.tip && h("p", { class: "small has-tip" }, "Есть совет"),
         h("p", { class: "small" }, s.fresh > 0 && h("b", { class: "good" }, `${count(s.fresh, "новое", "новых", "новых")} за сутки`), s.fresh > 0 && s.median && ", ", s.median && `красная цена ${money(neat(s.median))}`)),
       (() => { const t = toggle("", "", s.active, (on, b) => power(s, on, b).then(draw)); t.setAttribute("aria-label", `Следить: ${s.name}`); return t; })())));
     if (!store.searches.length) add(list, h("div", { class: "empty" }, h("h2", null, "Пока ни одного"), h("p", { class: "note" }, "Напишите, что ищете, — и бот начнёт следить."), btn("Начать", () => tab("create"), "main")));
@@ -65,6 +66,7 @@ function drawSearch(node, s) {
     h("section", { class: "sheet" }, h("div", null, siteTag(s), " ", h("span", { class: "note" }, title)), status(s),
       h("div", { class: "row wrap gap" }, btn("Настроить", () => go("edit", { id: s.id }), "main slim"), check, h("div", { class: "grow" }),
         (() => { const t = toggle("", "", s.active, (on, b) => power(s, on, b)); t.classList.add("fit"); t.setAttribute("aria-label", "Следить"); return h("div", null, t); })())),
+    s.advice && advice(node, s),
     h("section", { class: "sheet" }, h("h2", null, "Сколько просят сейчас"), s.prices.length >= 5 ? [
       s.stats && h("div", { class: "row wrap" }, h("div", null, h("p", { class: "note small" }, "Красная цена"), tag(neat(s.stats.median), false, "mid")),
         h("p", { class: "note grow" }, `Обычно от ${money(neat(s.stats.low))} до ${money(neat(s.stats.high))}. Дешевле ${money(neat(s.stats.median * 0.88))} — уже выгодно.`)),
@@ -76,6 +78,24 @@ function drawSearch(node, s) {
     s.new_days.some(Boolean) && h("section", { class: "sheet" }, h("h2", null, "Новые за две недели"), perDay(s.new_days)),
     s.top.length > 0 && h("section", { class: "sheet flush" }, h("h2", { class: "in" }, "Лучшие сейчас"), s.top.map((c) => row(c)),
       h("div", { class: "in" }, h("button", { class: "link", onclick: () => go("feed", { search: s.id }) }, "Все объявления"))));
+}
+/** Совет бота: каждая поправка — кнопка с проверенным итогом. */
+function advice(node, s) {
+  const send = async (what, b) => {
+    if (b) busy(b, true);
+    const r = await attempt(() => api.post(`searches/${s.id}/advice`, { do: what }));
+    if (b) busy(b, false);
+    if (r) drawSearch(node, keep(r));
+    return r;
+  };
+  return h("section", { class: "sheet advice" }, h("h2", null, s.advice.title), h("p", null, s.advice.text),
+    h("div", { class: "fixes" }, s.advice.fixes.map((f, n) => h("button", { class: "fix", onclick: async (e) => {
+      if (await send(n, e.currentTarget)) toast(`Готово: ${f.label[0].toLowerCase()}${f.label.slice(1)}`, { text: "Вернуть", run: async () => { if (await send("undo")) toast("Вернул как было"); } });
+    } }, h("span", null, f.label), f.effect && h("b", null, f.effect)))),
+    h("div", { class: "row wrap" }, h("button", { class: "link", onclick: () => go("feed", { search: s.id, tab: "skipped" }) }, "Посмотреть отсеянные"),
+      h("div", { class: "grow" }), h("button", { class: "link", onclick: () => menu("Без этого совета", [
+        { icon: "check", text: "Оставить как есть", run: () => send("later") },
+        { icon: "close", text: "Больше не советовать про это отслеживание", run: () => send("never") }]) }, "Не нужно")));
 }
 const table = (days) => h("details", { class: "more" }, h("summary", null, "Таблицей"), h("div", { class: "scroll-x" }, h("table", null,
   h("thead", null, h("tr", null, h("th", null, "День"), h("th", { class: "n" }, "Красная цена"), h("th", { class: "n" }, "Обычно"), h("th", { class: "n" }, "Объявл."))),

@@ -7,6 +7,7 @@ import json
 import re
 import time
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlencode
 
@@ -105,6 +106,9 @@ class FakeFetcher:
         self.mode = "fake"
         self.stats = {"requests": 0, "ok": 0, "blocked": 0, "errors": 0, "browser": 0, "cache": 0}
         self.last_error = ""
+        self.last: dict = {}
+        self.roomy = True
+        self.browser = SimpleNamespace(available=None)
 
         class _Pool:
             def summary(self):

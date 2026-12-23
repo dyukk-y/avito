@@ -22,6 +22,8 @@ from aiogram import Bot  # noqa: E402
 from aiohttp import web  # noqa: E402
 
 from avitobot import actions as A  # noqa: E402
+from avitobot import advisor  # noqa: E402
+from avitobot.analysis.junk import RULES  # noqa: E402
 from avitobot.avito.parser import Listing  # noqa: E402
 from avitobot.config import Settings  # noqa: E402
 from avitobot.db import repo  # noqa: E402
@@ -143,6 +145,18 @@ async def fill() -> None:
         price = round(R.gauss(38500, 2600) / 500) * 500
         await put(ps, listing(4090100000 + i, R.choice(["PlayStation 5 с дисководом", "Sony PlayStation 5", "PS5 Slim 1 ТБ", "PlayStation 5, 2 геймпада"]), price,
                               "Приставка в отличном состоянии, не вскрывалась, коробка и чек. Проверка при встрече.", "ps", seller_type="Частное лицо"), hours=i * 7 + 1, notified=i < 9)
+
+    f = spec("macbook air m1 до 65к москва")
+    mac = (await repo.create_search(1, f.pop("name"), f.pop("url"), 300, site=f.pop("site"), **f)).id
+    await repo.update_search(mac, **{**base, "checks": 2100, "created_at": now - timedelta(days=9)})
+    for i in range(17):
+        shop = i % 5 < 3
+        await put(mac, listing(4077700000 + i, "MacBook Air 13 M1 8/256", 52000 + i * 700,
+                               "Магазин техники. Гарантия 12 месяцев, рассрочка, trade-in, все цвета в наличии." if shop else "Ноутбук рабочий, коробка и зарядка есть. Стоял на витрине.",
+                               "phone", seller_type="Компания" if shop else "Частное лицо"), hours=i * 4 + 1, notified=False,
+                  reason=f"🧹 {RULES['shops'].reason}" if shop else "стоп-слово «витрина»")
+    await repo.update_search(mac, exclude_words="витрина")
+    await advisor.offer(await repo.get_search(mac), user, RT.settings)
 
     today = now.date()
     for sid, start, end, spread in ((phone, 50500, 47300, 0.05), (camry, 2_150_000, 2_260_000, 0.08), (ps, 41000, 38500, 0.05)):

@@ -1,19 +1,19 @@
 """Разбор HTML Авито: выдача поиска и страница объявления.
 
 Вёрстка Авито меняется, поэтому у каждого поля несколько запасных способов найти его:
-data-marker → микроразметка schema.org → классы по префиксу → мета-теги.
+data-marker → микроразметка schema.org → классы по префиксу → мета-теги → данные страницы (state.py).
 """
 from __future__ import annotations
 
 import json
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from urllib.parse import unquote
 
 from bs4 import BeautifulSoup, Tag
 
+from . import state
 from .urls import extract_item_id, normalize_item_url
 
 BASE = "https://www.avito.ru"
@@ -128,7 +128,7 @@ def parse_age(date_text: str | None, now: datetime | None = None) -> timedelta |
 
 # Признаки нормальной страницы: если они есть, слово «captcha» где-то в скриптах — не блокировка
 CONTENT_MARKERS = ('data-marker="item"', 'data-marker="item-view', 'data-ftid="bulls-list_bull"',
-                   'data-ftid="bull_title"', 'data-marker="catalog-serp"', '"@type":"product"', '"@type": "product"')
+                   'data-ftid="bull_title"', 'data-marker="catalog-serp"', 'pricedetailed', '"@type":"product"', '"@type": "product"')
 
 
 def detect_block(html: str | None, status: int | None = None) -> str | None:
@@ -245,7 +245,32 @@ def parse_search(html: str | None) -> list[Listing]:
         if listing and listing.item_id not in seen:
             seen.add(listing.item_id)
             result.append(listing)
-    return result
+    return _with_state(result, html)
+
+
+def _with_state(cards: list[Listing], html: str) -> list[Listing]:
+    """Вёрстку поменяли — берём то же самое из данных страницы: карточки целиком или поля, которых в них не стало."""
+    def missing(name: str) -> bool:
+        return sum(1 for c in cards if not getattr(c, name)) * 2 > len(cards)
+
+    lost = [name for name in ("price", "address", "date_text", "image_url", "description") if missing(name)]
+    if cards and not lost:
+        return cards
+    data = {l.item_id: l for l in map(_from_offer, state.offers(html))}
+    if not cards:
+        return list(data.values())
+    return [replace(c, **{name: getattr(c, name) or getattr(data[c.item_id], name) for name in lost}) if c.item_id in data else c
+            for c in cards]
+
+
+def _from_offer(x: dict) -> Listing:
+    path = str(x.get("urlPath") or x.get("url"))
+    seller_id, company = state.offer_seller(x)
+    return Listing(item_id=str(x["id"]), title=clean_text(x["title"], 200) or "Без названия",
+                   url=normalize_item_url(path if path.startswith("http") else BASE + path), price=state.offer_price(x),
+                   description=clean_text(str(x.get("description") or ""), 600), address=clean_text(state.offer_place(x), 150),
+                   date_text=state.offer_date(x), image_url=next(iter(photo_urls([state.offer_photo(x)])), None),
+                   seller_type="Компания" if company else "", seller_id=seller_id)
 
 
 def _parse_card(card: Tag) -> Listing | None:
@@ -303,11 +328,6 @@ def _parse_card(card: Tag) -> Listing | None:
 # --------------------------------------------------------------- фото объявления
 
 MAX_PHOTOS = 20
-_STATE = re.compile(r"""window\.__(?:initialData|preloadedState)__\s*=\s*("(?:[^"\\]|\\.)*")|"""
-                    r"""__staticRouterHydrationData\s*=\s*JSON\.parse\(("(?:[^"\\]|\\.)*")\)""")
-_SIZE = re.compile(r"(\d{2,4})x(\d{2,4})")
-_NOT_OURS = re.compile(r"similar|recommend|related|other|banner|seller|shop|avatar", re.I)
-
 
 def photo_urls(raw: list[str]) -> list[str]:
     """Только настоящие адреса картинок, без повторов."""
@@ -319,51 +339,10 @@ def photo_urls(raw: list[str]) -> list[str]:
     return out[:MAX_PHOTOS]
 
 
-def _biggest(sizes: dict) -> str:
-    """{"640x480": адрес, "1280x960": адрес} → самая крупная, но не больше полутора тысяч точек."""
-    best = (0, "")
-    for key, url in sizes.items():
-        m = _SIZE.fullmatch(str(key))
-        if m and isinstance(url, str) and url.startswith(("http", "//")) and best[0] < int(m[1]) <= 1600:
-            best = (int(m[1]), url)
-    return best[1]
-
-
-def _photo_of(x) -> str:
-    """Одно фото в данных страницы: размеры лежат прямо в нём или внутри urls / sizes."""
-    if not isinstance(x, dict):
-        return ""
-    return next((u for d in (x, x.get("urls"), x.get("sizes")) if isinstance(d, dict) and (u := _biggest(d))), "")
-
-
-def _gallery(node, inside: bool = False, depth: int = 0) -> list[str]:
-    """Набор фото из данных страницы. Смотрим только внутрь самого объявления: рядом лежат картинки похожих."""
-    if depth > 14:
-        return []
-    if isinstance(node, list):
-        if inside and (found := [u for x in node if (u := _photo_of(x))]):
-            return found
-        children = [("", x) for x in node]
-    elif isinstance(node, dict):
-        children = [(k, x) for k, x in node.items() if not _NOT_OURS.search(str(k))]
-    else:
-        return []
-    for key, x in children:
-        if found := _gallery(x, inside or key in ("buyerItem", "item", "galleryInfo"), depth + 1):
-            return found
-    return []
-
-
 def item_photos(soup: BeautifulSoup, html: str, main: str | None) -> list[str]:
     """Все фото: из данных страницы, а если их нет — из галереи и разметки для поисковиков."""
-    for m in _STATE.finditer(html):
-        try:
-            text = json.loads(m.group(1) or m.group(2))
-            data = json.loads(unquote(text) if text.lstrip().startswith("%") else text)
-        except (ValueError, TypeError):
-            continue
-        found = photo_urls(_gallery(data))
-        if found:
+    for data in state.blobs(html):
+        if found := photo_urls(state.gallery(data)):
             return found
     frames = soup.select('[data-marker*="gallery"] [data-url], [data-marker^="image-frame"][data-url]')
     urls = [_attr(t, "data-url") for t in frames]

@@ -83,8 +83,10 @@ def parse_item(site: str, html: str, url: str) -> Listing | None:
 
 # «Ничего не найдено» — сайт сам говорит, что выдача пустая (иначе это могла быть проверка на робота)
 _EMPTY_RE = re.compile(r"ничего\s+не\s+найдено|не\s+найдено\s+ни\s+одного|объявлений\s+не\s+найдено|нет\s+объявлений|"
-                       r"по\s+(?:вашему|данному)\s+запросу\s+(?:ничего|объявлений)|data-marker=\"empty|0\s+объявлений", re.I)
+                       r"по\s+(?:вашему|данному)\s+запросу\s+(?:ничего|объявлений)|data-marker=\"empty|"
+                       r"(?<!\d)(?<!\d\s)0\s+объявлений", re.I)
+_SCRIPTS = re.compile(r"<script\b.*?</script>", re.S | re.I)      # там лежат все надписи сайта, в том числе ненужные сейчас
 
 
 def says_empty(html: str) -> bool:
-    return bool(_EMPTY_RE.search(html))
+    return bool(_EMPTY_RE.search(_SCRIPTS.sub(" ", html)))
