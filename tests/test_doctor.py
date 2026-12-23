@@ -172,7 +172,7 @@ class Broken:
     def __init__(self, *answers) -> None:
         self.answers, self.last = list(answers), {}
 
-    async def get(self, url: str, use_cache: bool = True) -> str:
+    async def get(self, url: str, use_cache: bool = True, patient: bool = False) -> str:
         x = self.answers.pop(0)
         if isinstance(x, Exception):
             raise x

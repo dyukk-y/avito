@@ -5,6 +5,9 @@
 * ProxyPool — ротация прокси с «остыванием» заблокированных адресов.
 * Fetcher — общий фасад: пауза между запросами, кэш одинаковых ссылок, авто-переключение на браузер.
 
+Сайт ограничил доступ — фоновые проверки ждут (RestingError), пока не «остынет» хотя бы один адрес: повторы продлевают блокировку.
+Человек, нажавший кнопку сам, пробует сразу.
+
 У Авито и Дрома раздельные очереди и раздельное состояние прокси: блокировка прокси на Авито не мешает
 ему работать с Дромом, а частые проверки Дрома не замедляют Авито.
 """
@@ -18,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from .parser import BlockedError, detect_block
+from .parser import BlockedError, RestingError, detect_block, has_content
 
 SITES = ("avito", "drom")
 TEST_URLS = {"avito": "https://www.avito.ru/", "drom": "https://auto.drom.ru/"}
@@ -65,6 +68,7 @@ class ProxyState:
     fails: int = 0
     blocks: int = 0
     cooldown_until: float = 0.0
+    blocked: bool = False      # отдыхает из-за блокировки, а не из-за обрывов связи
     last_error: str = ""
 
     @property
@@ -97,7 +101,14 @@ class ProxyPool:
         # все «остывают» — берём тот, что освободится раньше всех
         return min(self.states, key=lambda s: s.cooldown_until)
 
+    @property
+    def rest(self) -> float:
+        """Сколько секунд сайт просил не беспокоить. 0 — есть свободный адрес."""
+        first = min(self.states, key=lambda s: s.cooldown_until)
+        return 0.0 if first.available or not any(s.blocked for s in self.states) else first.cooldown_until - time.monotonic()
+
     def report_ok(self, state: ProxyState) -> None:
+        state.blocked = False
         state.ok += 1
         state.fails = 0
         state.cooldown_until = 0
@@ -105,9 +116,10 @@ class ProxyPool:
     def report_block(self, state: ProxyState, reason: str) -> None:
         state.blocks += 1
         state.fails += 1
+        state.blocked = True
         state.last_error = reason
-        # 5 мин, 10, 20 … до 2 часов
-        delay = min(300 * 2 ** (state.fails - 1), 7200)
+        # 5 мин, 10, 20 … до 2 часов; единственный адрес заменить нечем — его пробуем хотя бы раз в полчаса
+        delay = min(300 * 2 ** min(state.fails - 1, 6), 7200 if len(self.states) > 1 else 1800)
         state.cooldown_until = time.monotonic() + delay
         log.warning("Прокси %s заблокирован (%s), пауза %d c", state.label, reason, delay)
 
@@ -298,14 +310,18 @@ class Fetcher:
                 await asyncio.sleep(wait)
             self._last_request[site] = time.monotonic()
 
-    async def get(self, url: str, use_cache: bool = True) -> str:
-        """HTML страницы. Одинаковые ссылки от разных пользователей скачиваются один раз."""
+    async def get(self, url: str, use_cache: bool = True, patient: bool = False) -> str:
+        """HTML страницы. Одинаковые ссылки от разных пользователей скачиваются один раз.
+
+        patient — запрос может подождать: пока сайт просит паузу, не трогаем его, а сразу говорим, сколько осталось."""
         now = time.monotonic()
         cached = self._cache.get(url)
         if use_cache and cached and now - cached[0] < self.cache_ttl:
             self.stats["cache"] += 1
             return cached[1]
         task = self._inflight.get(url)
+        if task is None and patient and (rest := self.pools[site_key(url)].rest):
+            raise RestingError(rest)
         if task is None:
             # отдельная задача: если тот, кто первым попросил страницу, устал ждать, остальные её всё равно получат
             task = asyncio.create_task(self._load(url))
@@ -330,10 +346,13 @@ class Fetcher:
         attempts = max(2, min(len(pool.states) + 1, 4))
         last: Exception | None = None
         blocked = ""
+        refused: set[int] = set()                         # с каких адресов не пустили даже браузер
         for attempt in range(attempts):
             state = pool.acquire()
             use_browser = self.mode == "browser" or (
                 self.mode == "auto" and attempt > 0 and self.roomy and self.browser.available is not False)
+            if blocked and not state.available and (not use_browser or id(state) in refused):
+                break                                     # с этого адреса только что не пустили, а другого нет
             await self._wait_gap(site)
             self.stats["requests"] += 1
             started = time.monotonic()
@@ -352,7 +371,7 @@ class Fetcher:
                     await self.http.reset(state.url)
                 last = exc
                 continue
-            if result.status == 404:
+            if result.status in (404, 410):
                 pool.report_ok(state)
                 raise LookupError("Страница не найдена (404) — объявление снято или ссылка неверна")
             if result.status >= 500:                      # сбой сайта или прокси — не «пустая выдача»
@@ -361,7 +380,9 @@ class Fetcher:
                 pool.report_error(state, f"HTTP {result.status}")
                 last = ConnectionError(self.last_error)
                 continue
-            reason = detect_block(result.html, result.status)
+            # браузер сам проходит проверку «вы не робот»: код ответа ещё от неё, а страница уже настоящая
+            passed = result.via == "browser" and has_content(result.html)
+            reason = None if passed else detect_block(result.html, result.status)
             if reason:
                 self.stats["blocked"] += 1
                 self.last_error = f"{'Дром' if site == 'drom' else 'Авито'}: {reason} ({state.label}, {result.via})"
@@ -369,6 +390,14 @@ class Fetcher:
                 await self.http.reset(state.url)
                 last = BlockedError(reason)
                 blocked = reason
+                if use_browser:
+                    refused.add(id(state))
+                continue
+            if result.status >= 400 and not passed:
+                self.stats["errors"] += 1
+                self.last_error = f"HTTP {result.status} ({state.label}, {result.via})"
+                pool.report_error(state, f"HTTP {result.status}")
+                last = ConnectionError(self.last_error)
                 continue
             pool.report_ok(state)
             self.stats["ok"] += 1

@@ -14,6 +14,7 @@ from .models import KV, BlockedSeller, Favorite, Hidden, Item, MarketDay, Pendin
 from .session import session
 
 GONE = "уже снято с публикации"
+RESERVED = "забронировано другим покупателем"          # освободится — пришлём
 RESTORED = "↩️ возвращено"          # пользователь вернул из отсева: фильтры это объявление больше не трогают
 
 
@@ -188,14 +189,37 @@ async def known_items(search_id: int, item_ids: list[str]) -> dict[str, Item]:
         return {r.item_id: r for r in rows}
 
 
+EXTRA = ("views", "views_today", "views_days", "seller_since", "seller_reply")
+FULL_FRESH = timedelta(hours=6)       # столько верим прочитанной странице: потом цена и просмотры другие, а то и продано
+
+
+def _extra(l: Listing) -> str:
+    known = {name: v for name in EXTRA if (v := getattr(l, name)) not in (None, "")}
+    return json.dumps(known, ensure_ascii=False) if known else ""
+
+
+def _loads(raw: str | None) -> dict:
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def is_stale(item: Item) -> bool:
+    """Страницу читали давно (или в прошлой версии бота, когда время не запоминали)."""
+    return item.is_full and (item.full_at is None or utcnow() - item.full_at > FULL_FRESH)
+
+
 def _item_from_listing(search_id: int, l: Listing, notified: bool, reason: str = "") -> Item:
     return Item(search_id=search_id, fp=fingerprint(l), skip_reason=reason[:80],
                 item_id=l.item_id, title=l.title[:255], url=l.url, price=l.price, base_price=l.price,
                 seller_id=l.seller_id[:80],
                 first_price=l.price, description=l.description, address=l.address[:255],
                 date_text=l.date_text[:64], image_url=l.image_url, seller=l.seller[:128],
-                seller_type=l.seller_type[:40], seller_rating=l.seller_rating[:20], specs=l.specs[:300],
+                seller_type=l.seller_type[:40], seller_rating=l.seller_rating[:40], specs=l.specs[:300], extra=_extra(l),
                 params=json.dumps(l.params, ensure_ascii=False) if l.params else "", is_full=l.is_full,
+                full_at=utcnow() if l.is_full else None,
                 images=json.dumps(l.images) if len(l.images) > 1 else "",
                 has_delivery=l.has_delivery, notified=notified, first_seen=utcnow(), last_seen=utcnow())
 
@@ -224,23 +248,24 @@ def photos_of(item: Item) -> list[str]:
 
 
 def item_to_listing(item: Item) -> Listing:
-    try:
-        params = json.loads(item.params) if item.params else {}
-    except ValueError:
-        params = {}
+    extra = {k: v for k, v in _loads(item.extra).items() if k in EXTRA}
+    if item.full_at is None or utcnow() - item.full_at > timedelta(hours=12):
+        extra.pop("views_today", None)                 # «сегодня» было не сегодня
     return Listing(item_id=item.item_id, title=item.title, url=item.url, price=item.price,
                    description=item.description or "", address=item.address or "", date_text=_date_now(item),
                    image_url=item.image_url, seller=item.seller or "", seller_type=item.seller_type or "",
-                   seller_rating=item.seller_rating or "", has_delivery=item.has_delivery, params=params,
+                   seller_rating=item.seller_rating or "", has_delivery=item.has_delivery, params=_loads(item.params),
                    is_full=item.is_full, images=photos_of(item), specs=item.specs or "", seller_id=item.seller_id or "",
-                   site="drom" if item.item_id.startswith("d") else "avito")
+                   site="drom" if item.item_id.startswith("d") else "avito", **extra)
 
 
 async def save_full_item(item_pk: int, l: Listing) -> None:
     """Обновляет объявление данными со страницы объявления."""
-    values = dict(description=l.description, is_full=True, has_delivery=l.has_delivery,
+    values = dict(description=l.description, is_full=True, full_at=utcnow(), has_delivery=l.has_delivery,
                   params=json.dumps(l.params, ensure_ascii=False) if l.params else "",
-                  seller=l.seller[:128], seller_type=l.seller_type[:40], seller_rating=l.seller_rating[:20])
+                  seller=l.seller[:128], seller_type=l.seller_type[:40], seller_rating=l.seller_rating[:40])
+    if extra := _extra(l):
+        values["extra"] = extra
     if l.images:
         values["images"] = json.dumps(l.images)
     if l.seller_id:

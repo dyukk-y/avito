@@ -23,7 +23,7 @@ from ..analysis.market import Market
 from ..analysis.price import compute_stats
 from ..analysis.score import Score
 from ..avito.fetcher import Fetcher
-from ..avito.parser import BlockedError, Listing
+from ..avito.parser import BlockedError, Listing, RestingError
 from ..bot.cards import card_keyboard, card_text, favorite_keyboard, fit, money
 from ..config import Settings
 from ..db import repo
@@ -45,6 +45,8 @@ STOP_AFTER_404 = 3
 ADVICE_HOURS = (12, 20)                     # советы — не новости, ночью и утром с ними не лезем
 TG_DOWN = timedelta(minutes=1)              # Telegram не отвечает — столько не ждём его на каждой карточке, а копим очередь
 FLOOD = 8                                   # столько «новых» сразу после пустой выдачи — это вся выдача, а не новинки
+NIGHT_PACE = 3                              # в тихие часы карточки всё равно ждут утра — проверяем втрое реже
+SHUT_OUT = timedelta(hours=2)               # столько сайт не пускает — пора сказать человеку
 EMPTY_PAGE = "сайт отдал страницу без объявлений — возможно, просил подтвердить, что вы не робот"
 
 
@@ -90,6 +92,8 @@ class Monitor:
         self.shelf = Shelf(settings)
         self.watch = Watch()
         self._advised: dict[int, date] = {}
+        self._shut: dict[str, datetime] = {}               # площадка → с какого времени не пускает
+        self._shut_told: dict[str, set[int]] = {}          # площадка → кому об этом уже сказали
         self.on_trouble = None               # колбэк (площадка, что не так): сайт, похоже, поменял страницу
 
     # ------------------------------------------------------------ жизненный цикл
@@ -209,7 +213,7 @@ class Monitor:
         now = repo.utcnow()
         site = search.site or "avito"
         try:
-            html = await self.fetcher.get(search.url, use_cache=not manual)
+            html = await self.fetcher.get(search.url, use_cache=not manual, patient=not manual)
             listings = sites.parse_search(site, html)
         except Exception as exc:
             failed: Exception | None = exc
@@ -224,8 +228,13 @@ class Monitor:
         search = current
         if isinstance(failed, LookupError):
             return await self._on_not_found(search, failed, now, quiet)
+        if isinstance(failed, BlockedError):
+            await self._shut_out(site, search.user_id)
+        if isinstance(failed, RestingError):
+            return await self._on_rest(search, failed, now)
         if failed is not None:
             return await self._on_error(search, failed, now)
+        await self._let_in(site)
 
         # пустая выдача бывает и на законных основаниях, но если сайт об этом не говорит — покажем в статусе
         warning = "" if listings or sites.says_empty(html) else EMPTY_PAGE
@@ -296,11 +305,12 @@ class Monitor:
                 for item in overflow:
                     await repo.add_pending(user.id, item.id, "new")
 
-        await self._price_drops(judge, listings, known, result, in_quiet_now)
+        freed = await self._freed(judge, listings, known, result, in_quiet_now)
+        await self._price_drops(judge, [l for l in listings if l.item_id not in freed], known, result, in_quiet_now)
         await repo.touch_items(search.id, [l.item_id for l in listings])      # одна отметка времени на всю выдачу
         junk = sum(n for r, n in result.skipped.items() if r.startswith(JUNK_MARK))
         await repo.finish_check(search.id, url, found=sent_or_queued, junk=junk,
-                                **self._ok_fields(search, now, len(listings), 0, warning))
+                                **self._ok_fields(search, user, now, len(listings), warning))
         await self._remember_market(search.id)
         if sent_or_queued or result.price_drops:
             log.info("Поиск %s «%s»: новых %d, отправлено %d, снижений цены %d, проверено целиком %d, отсеяно %s",
@@ -332,16 +342,16 @@ class Monitor:
             search = await repo.get_search(search.id) or search
         judge = await Judge.build(search, user, self.settings, [l.item_id for l in listings])
         judge.learn_prices(fresh)
-        good, junk = [], []
+        good, junk, busy = [], [], []
         for l in fresh:
             v = judge.judge(l, check_words=False, check_age=False)
             judge.ctx.seen_fp.add(fingerprint(l))
-            (junk if v.reason.startswith(JUNK_MARK) else good).append((l, v))
+            (junk if v.reason.startswith(JUNK_MARK) else busy if v.reason == repo.RESERVED else good).append((l, v))
         await repo.add_items(search.id, [l for l, _ in good], notified=False)
-        await self._save_rejected(search, junk, result)
+        await self._save_rejected(search, junk + busy, result)
         await repo.touch_items(search.id, list(known))       # уже знакомые по прежней ссылке — тоже часть новой выдачи
         await repo.finish_check(search.id, search.url, junk=len(junk), initialized=True,
-                                **self._ok_fields(search, now, len(listings), 0, warning))
+                                **self._ok_fields(search, user, now, len(listings), warning))
         await self._remember_market(search.id)
         if not quiet:
             stats = compute_stats([l.price for l, _ in good if l.price])
@@ -378,7 +388,7 @@ class Monitor:
             if page_new < 0.9 * size:
                 break
             try:
-                html = await self.fetcher.get(sites.page_url(search.site or "avito", search.url, page), use_cache=False)
+                html = await self.fetcher.get(sites.page_url(search.site or "avito", search.url, page), use_cache=False, patient=True)
                 extra = sites.parse_search(search.site or "avito", html)
             except Exception as exc:
                 log.info("Поиск %s: страница %d не открылась (%s)", search.id, page, exc)
@@ -415,7 +425,7 @@ class Monitor:
             result.deep += 1
             self.total_deep += 1
             try:
-                full = merge_full(l, await asyncio.wait_for(self.load_full(l.url), timeout=60))
+                full = merge_full(l, await asyncio.wait_for(self.load_full(l.url, patient=True), timeout=60))
             except LookupError:
                 return l, Verdict(reason=repo.GONE)
             except BlockedError:
@@ -431,6 +441,34 @@ class Monitor:
         if full.closed:
             return full, Verdict(reason=repo.GONE)
         return full, judge.judge(full, repeat=True)
+
+    # ------------------------------------------------------------ бронь сняли
+
+    async def _freed(self, judge: Judge, listings: list[Listing], known: dict[str, Item], result: CheckResult,
+                     in_quiet_now: bool) -> set[str]:
+        """🔓 Подходило, но было забронировано, а теперь снова продаётся: для человека это новое объявление."""
+        done: set[str] = set()
+        for l in listings:
+            old = known.get(l.item_id)
+            if old is None or old.skip_reason != repo.RESERVED or l.reserved is not False:
+                continue
+            done.add(l.item_id)
+            v, shown = judge.recheck(old, l), l
+            if v.ok and not old.is_full:
+                shown, v = await self._deep_check(judge, l, v, result)
+                if await repo.get_item(old.id) is None:
+                    break                                # отслеживание удалили
+                if shown.is_full:
+                    await repo.save_full_item(old.id, shown)
+            await repo.update_item(old.id, skip_reason=v.reason[:80], notified=v.ok, price=l.price, base_price=l.price)
+            if not v.ok:
+                continue
+            result.sent += 1
+            if in_quiet_now:
+                await repo.add_pending(judge.user.id, old.id, "free")
+            else:
+                await self._deliver(judge.user, old, shown, judge.search, v, kind="free", mute=judge.muted(shown, v))
+        return done
 
     # ------------------------------------------------------------ снижение цены
 
@@ -495,11 +533,18 @@ class Monitor:
         return ("🎯 В названиях объявлений этой выдачи редко встречаются слова вашего запроса, поэтому правило "
                 "«не по запросу» для этого отслеживания выключено — иначе оно отсеяло бы почти всё.")
 
-    def _ok_fields(self, search: Search, now: datetime, count: int, streak: int, warning: str = "") -> dict:
-        jitter = random.uniform(0.85, 1.2)
+    def _ok_fields(self, search: Search, user: User, now: datetime, count: int, warning: str = "") -> dict:
         return dict(checks=Search.checks + 1, last_check_at=now, last_ok_at=now, last_error=warning,
-                    error_streak=streak, last_count=count,
-                    next_check_at=now + timedelta(seconds=int(search.interval * jitter)))
+                    error_streak=0, last_count=count, next_check_at=now + timedelta(seconds=int(self._pace(search, user))))
+
+    def _pace(self, search: Search, user: User) -> float:
+        """Через сколько секунд проверить снова. Ночью реже: меньше запросов — реже блокировки, а к утру вернёмся к обычному."""
+        usual = search.interval * random.uniform(0.85, 1.2)
+        local = self.now_local()
+        if not in_quiet(local.hour, user.quiet_from, user.quiet_to):
+            return usual
+        left = ((user.quiet_to - local.hour) % 24) * 3600 - local.minute * 60 - local.second
+        return max(usual, min(usual * NIGHT_PACE, 3600, left + random.uniform(0, 60)))
 
     async def _on_not_found(self, search: Search, exc: Exception, now: datetime, quiet: bool) -> CheckResult:
         """404. У работавшего отслеживания это бывает и случайно, поэтому останавливаем не с первого раза."""
@@ -512,23 +557,50 @@ class Monitor:
                                                   "Проверьте параметры в разделе «🔎 Мои отслеживания».")
         return CheckResult(ok=False, error=str(exc))
 
+    async def _on_rest(self, search: Search, exc: RestingError, now: datetime) -> CheckResult:
+        """Сайт просил паузу: это не новая ошибка, просто вернёмся, когда она кончится — и не все сразу."""
+        reason = f"{sites.NAMES[search.site or 'avito']} ограничил доступ ({exc})"
+        await repo.update_search(search.id, last_error=reason,
+                                 next_check_at=now + timedelta(seconds=int(exc.seconds + random.uniform(5, 60))))
+        return CheckResult(ok=False, error=reason)
+
+    async def _shut_out(self, site: str, user_id: int) -> None:
+        """Сайт не пускает уже давно. Говорим один раз на площадку, а не про каждое отслеживание."""
+        since = self._shut.setdefault(site, datetime.now())
+        told = self._shut_told.setdefault(site, set())
+        if datetime.now() - since < SHUT_OUT or user_id in told:
+            return
+        told.add(user_id)
+        name = sites.NAMES[site]
+        text = (f"⏳ <b>{name} не пускает уже больше двух часов</b>\n"
+                "Так сайт отвечает, когда запросов с одного адреса слишком много. Отслеживания целы: пробую сам, с паузами, "
+                "и напишу, когда откроется.\n\n"
+                "Если это повторяется, проверяйте реже или добавьте мобильный либо резидентский прокси России: "
+                "<code>/admin</code> → «🌐 Прокси».")
+        await self._send_text(user_id, text, silent=True)
+
+    async def _let_in(self, site: str) -> None:
+        self._shut.pop(site, None)
+        for user_id in self._shut_told.pop(site, ()):
+            await self._send_text(user_id, f"✅ <b>{sites.NAMES[site]} снова открывается</b>, отслеживания работают.", silent=True)
+
     async def _on_error(self, search: Search, exc: Exception, now: datetime,
                         streak: int | None = None) -> CheckResult:
         streak = streak or search.error_streak + 1
         reason = str(exc) or type(exc).__name__
         if isinstance(exc, BlockedError):
-            reason = f"{'Дром' if search.site == 'drom' else 'Авито'} ограничил доступ ({exc})"
+            reason = f"{sites.NAMES[search.site or 'avito']} ограничил доступ ({exc})"
         # экспоненциальная пауза: интервал × 2^n, но не больше часа
         delay = min(search.interval * 2 ** min(streak - 1, 4), 3600)
         await repo.update_search(search.id, error_streak=streak, last_error=reason[:500], checks=Search.checks + 1,
                                  last_check_at=now, next_check_at=now + timedelta(seconds=int(delay)))
         log.warning("Поиск %s: ошибка #%d — %s; следующая попытка через %d c", search.id, streak, reason, delay)
-        if streak in (5, 20):
+        if streak in (5, 20) and not isinstance(exc, BlockedError):          # про блокировку — отдельное сообщение, одно на сайт
             await self._send_text(search.user_id,
                                   f"⚠️ Поиск «{_esc(search.name)}» не удаётся проверить уже {streak} раз подряд.\n"
                                   f"Причина: {_esc(reason)}\n\n"
-                                  "Бот продолжит попытки сам. Если так и будет — нужны качественные прокси "
-                                  "(мобильные/резидентские РФ): ⚙️ Настройки → 🛠 Администрирование → 🌐 Прокси.")
+                                  "Продолжу попытки сам. Если так и будет, нажмите <code>/admin</code> → «🩺 Самопроверка»: "
+                                  "она скажет, в чём дело.")
         return CheckResult(ok=False, error=reason)
 
     # ------------------------------------------------------------ отправка
@@ -661,7 +733,7 @@ class Monitor:
     def _night_summary(rows: list[tuple[Pending, Item, Search]]) -> str:
         lines = [f"🌙 <b>Пока вы отдыхали</b> — {len(rows)} уведомлений:"]
         for p, item, search in rows[:60]:
-            mark = "📉" if p.kind == "price" else "🆕"
+            mark = {"price": "📉", "free": "🔓"}.get(p.kind, "🆕")
             lines.append(f"{mark} <a href=\"{_esc(item.url)}\">{_esc(item.title[:55])}</a> — {money(item.price)}"
                          f" <i>({_esc(search.name[:25])})</i>")
         return fit(lines, more="…остальное — «📋 Последние» в карточке отслеживания")
@@ -777,7 +849,7 @@ class Monitor:
             return False
         full: Listing | None = None
         try:
-            full = await asyncio.wait_for(self.load_full(fav.url), timeout=60)
+            full = await asyncio.wait_for(self.load_full(fav.url, patient=True), timeout=60)
             gone = bool(full and full.closed)
         except LookupError:
             gone = True
@@ -796,6 +868,13 @@ class Monitor:
             await repo.add_price_point(fav.item_id, price)
         if price and fav.price and price < fav.price:
             await self._favorite_drop(user, fav, price)
+        was = bool(fav.reserved)
+        busy = was if full is None or full.reserved is None else full.reserved
+        if busy != was:
+            await repo.update_favorite(fav.id, reserved=busy)
+            text = ("⏳ <b>Забронировано</b>\n{}\n<i>Если бронировали не вы, сделка ещё может сорваться — напишу, когда бронь снимут.</i>"
+                    if busy else "🔓 <b>Бронь сняли</b> — снова можно купить\n{}")
+            await self._send_text(user.id, text.format(self._fav_line(fav)), favorite_keyboard(fav.url, fav.id))
         await repo.update_favorite(fav.id, checked_at=now, price=price or fav.price)
         return True
 
@@ -829,8 +908,8 @@ class Monitor:
 
     # ------------------------------------------------------------ страница объявления
 
-    async def load_full(self, url: str) -> Listing | None:
-        html = await self.fetcher.get(url)
+    async def load_full(self, url: str, patient: bool = False) -> Listing | None:
+        html = await self.fetcher.get(url, patient=patient)
         return sites.parse_item(sites.site_of(url) or "avito", html, url)
 
 

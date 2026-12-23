@@ -113,7 +113,7 @@ class CrawlFetcher:
                 return ["🟢 без прокси"]
         self.pool = _Pool()
 
-    async def get(self, url: str, use_cache: bool = True) -> str:
+    async def get(self, url: str, use_cache: bool = True, patient: bool = False) -> str:
         site, kind = sites.classify(url)
         if kind == "item":
             return DROM_ITEM_PAGE if site == "drom" else ITEM_PAGE

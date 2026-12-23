@@ -176,7 +176,7 @@ async def test_wider_search_starts_from_a_clean_page(user, cfg, bot, fake_sessio
     assert await advisor.undo(now, monitor)
     now = await repo.get_search(sid)
     assert now.max_price == 40000 and not now.initialized
-    [t.cancel() for t in list(monitor._bg)]
+    await monitor.stop()
 
 
 async def test_advice_expires_when_filters_change(user, cfg):

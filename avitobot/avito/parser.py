@@ -40,6 +40,13 @@ class Listing:
     closed: bool = False           # страница открылась, но объявление снято с публикации
     images: list[str] = field(default_factory=list)      # все фото объявления, первое — главное
     specs: str = ""                # «2.5 л, бензин, АКПП, 4WD, 85 тыс. км» — характеристики из карточки
+    # То, что сайт рассказывает сам, а продавец не пишет. Пусто или None — неизвестно
+    reserved: bool | None = None   # забронировано другим покупателем
+    views: int | None = None       # сколько раз открывали
+    views_today: int | None = None
+    views_days: int | None = None  # сколько дней объявление висело, когда столько насчитали
+    seller_since: str = ""         # «марта 2015» — с какого времени продавец на площадке
+    seller_reply: str = ""         # «Отвечает около часа»
 
     @property
     def text_blob(self) -> str:
@@ -50,6 +57,14 @@ class Listing:
 
 class BlockedError(Exception):
     """Авито показал страницу блокировки/капчи."""
+
+
+class RestingError(BlockedError):
+    """Сайт недавно ограничил доступ. Ждём, не стучимся: каждый новый запрос только продлевает блокировку."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = max(1.0, seconds)
+        super().__init__(f"жду {int(self.seconds // 60) + 1} мин, чтобы не продлевать блокировку")
 
 
 # --------------------------------------------------------------- утилиты
@@ -113,6 +128,12 @@ def parse_age(date_text: str | None, now: datetime | None = None) -> timedelta |
         return timedelta(hours=1)
     if "вчера" in t:
         return timedelta(days=1)
+    m = re.search(r"\b(\d\d)\.(\d\d)\.(\d{4})\b", t)
+    if m:
+        try:
+            return max(timedelta(0), now - datetime(int(m[3]), int(m[2]), int(m[1])))
+        except ValueError:
+            return None
     m = re.search(r"(\d{1,2})\s+([а-я]+)(?:\s+(\d{4}))?", t)
     if m and m.group(2) in _MONTHS:
         year = int(m.group(3)) if m.group(3) else now.year
@@ -128,23 +149,31 @@ def parse_age(date_text: str | None, now: datetime | None = None) -> timedelta |
 
 # Признаки нормальной страницы: если они есть, слово «captcha» где-то в скриптах — не блокировка
 CONTENT_MARKERS = ('data-marker="item"', 'data-marker="item-view', 'data-ftid="bulls-list_bull"',
-                   'data-ftid="bull_title"', 'data-marker="catalog-serp"', 'pricedetailed', '"@type":"product"', '"@type": "product"')
+                   'data-ftid="bull_title"', 'data-marker="catalog-serp"', 'data-marker="snippettitle"', 'pricedetailed', 'buyeritem',
+                   '"@type":"product"', '"@type": "product"')
+REFUSED = (401, 403, 429, 439)       # 439 — «докажите, что вы не робот» у защиты Авито
+
+
+def has_content(html: str | None) -> bool:
+    low = (html or "").lower()
+    return any(m in low for m in CONTENT_MARKERS)
 
 
 def detect_block(html: str | None, status: int | None = None) -> str | None:
     """Причина блокировки или None, если страница нормальная."""
-    if status in (403, 429):
+    if status in REFUSED:
         return f"HTTP {status}"
     if not html:
         return "пустой ответ"
-    low = html.lower()
-    if any(m in low for m in CONTENT_MARKERS):
+    if has_content(html):
         return None
-    head = low[:20000]
+    head = html[:20000].lower()
     markers = (
         ("доступ ограничен", "Доступ ограничен: проблема с IP"),
         ("проблема с ip", "Доступ ограничен: проблема с IP"),
-        ("firewall-title", "Антибот-проверка"),
+        ("firewall-", "Антибот-проверка"),
+        ("проверка безопасности", "Антибот-проверка"),
+        ('"too-many-requests"', "Слишком частые запросы"),
         ("geetest", "Капча"),
         ("captcha", "Капча"),
         ("вы робот", "Капча"),
@@ -167,14 +196,24 @@ def _attr(tag: Tag | None, name: str) -> str:
 _SELLER_RE = re.compile(r"/user/([\w-]{6,})(?:/|$|\?)|/brands/([\w.-]{2,})(?:/|$|\?)")
 
 
+def seller_id_of(link: str) -> str:
+    m = _SELLER_RE.search(link)
+    return (f"u:{m.group(1)}" if m.group(1) else f"b:{m.group(2)}")[:80] if m else ""
+
+
+def rating_with_reviews(rating: str, reviews: str) -> str:
+    """«4,9» и «25 отзывов» → «4,9 (25 отзывов)»: пятёрка по одному отзыву и по сотне — разные вещи."""
+    m = re.search(r"\d[\d\s]*отзыв\w*", clean_text(reviews))
+    return f"{rating} ({m.group()})" if rating and m and "(" not in rating else rating
+
+
 def seller_id_from(root: Tag | None) -> str:
     """Профиль продавца из ссылок внутри блока: имя «Иван» есть у тысяч людей, а ссылка — уникальна."""
     if root is None:
         return ""
     for a in root.find_all("a", href=True):
-        m = _SELLER_RE.search(str(a["href"]))
-        if m:
-            return (f"u:{m.group(1)}" if m.group(1) else f"b:{m.group(2)}")[:80]
+        if who := seller_id_of(str(a["href"])):
+            return who
     return ""
 
 
@@ -235,7 +274,7 @@ def parse_search(html: str | None) -> list[Listing]:
     if not html:
         return []
     soup = BeautifulSoup(html, "lxml")
-    cards = soup.select('div[data-marker="item"]') or soup.select('[data-marker="item"]')
+    cards = soup.select('[data-marker="item"]') or soup.select("div[data-item-id]") or _snippets(soup)
     result: list[Listing] = []
     seen: set[str] = set()
     for card in cards:
@@ -248,18 +287,28 @@ def parse_search(html: str | None) -> list[Listing]:
     return _with_state(result, html)
 
 
+def _snippets(soup: BeautifulSoup) -> list[Tag]:
+    """Другой вид выдачи: у карточки нет своей метки, есть только у названия и цены."""
+    out = []
+    for link in soup.select('a[data-marker="snippetTitle"]'):
+        box = link.find_parent(lambda t: t.name in ("div", "article", "li")
+                               and t.select_one('[data-marker^="snippetPrice"]') is not None)
+        if box is not None and len(box.select('a[data-marker="snippetTitle"]')) == 1:
+            out.append(box)
+    return out
+
+
 def _with_state(cards: list[Listing], html: str) -> list[Listing]:
-    """Вёрстку поменяли — берём то же самое из данных страницы: карточки целиком или поля, которых в них не стало."""
+    """Бронь видна только в данных страницы. А если вёрстку поменяли — берём оттуда и карточки целиком, и потерянные поля."""
     def missing(name: str) -> bool:
         return sum(1 for c in cards if not getattr(c, name)) * 2 > len(cards)
 
     lost = [name for name in ("price", "address", "date_text", "image_url", "description") if missing(name)]
-    if cards and not lost:
-        return cards
     data = {l.item_id: l for l in map(_from_offer, state.offers(html))}
     if not cards:
         return list(data.values())
-    return [replace(c, **{name: getattr(c, name) or getattr(data[c.item_id], name) for name in lost}) if c.item_id in data else c
+    return [replace(c, reserved=data[c.item_id].reserved, seller_id=c.seller_id or data[c.item_id].seller_id,
+                    **{name: getattr(c, name) or getattr(data[c.item_id], name) for name in lost}) if c.item_id in data else c
             for c in cards]
 
 
@@ -270,11 +319,11 @@ def _from_offer(x: dict) -> Listing:
                    url=normalize_item_url(path if path.startswith("http") else BASE + path), price=state.offer_price(x),
                    description=clean_text(str(x.get("description") or ""), 600), address=clean_text(state.offer_place(x), 150),
                    date_text=state.offer_date(x), image_url=next(iter(photo_urls([state.offer_photo(x)])), None),
-                   seller_type="Компания" if company else "", seller_id=seller_id)
+                   seller_type="Компания" if company else "", seller_id=seller_id, reserved=state.reserved(x))
 
 
 def _parse_card(card: Tag) -> Listing | None:
-    link = card.select_one('a[data-marker="item-title"]') or card.select_one('a[itemprop="url"]')
+    link = card.select_one('a[data-marker="item-title"], a[data-marker="snippetTitle"]') or card.select_one('a[itemprop="url"]')
     href = _attr(link, "href")
     url = normalize_item_url(href if href.startswith("http") else BASE + href) if href else ""
     item_id = _attr(card, "data-item-id") or (extract_item_id(url) if url else None)
@@ -290,15 +339,17 @@ def _parse_card(card: Tag) -> Listing | None:
     price_meta = card.select_one('meta[itemprop="price"]')
     price = parse_price(_attr(price_meta, "content"))
     if price is None:
-        price_tag = card.select_one('[data-marker="item-price"]')
+        price_tag = card.select_one('[data-marker="item-price"], [data-marker="snippetPriceValue"], [data-marker="snippetPrice"]')
         price = parse_price(price_tag.get_text(" ", strip=True)) if price_tag else None
 
     desc = _attr(card.select_one('meta[itemprop="description"]'), "content")
     if not desc:
-        block = _find_by_class_prefix(card, "descriptionStep") or _find_by_class_prefix(card, "bottomBlock")
+        block = (card.select_one('[data-marker="item-description"]') or _find_by_class_prefix(card, "descriptionStep")
+                 or _find_by_class_prefix(card, "bottomBlock"))
         desc = block.get_text(" ", strip=True) if block else ""
 
-    addr_tag = (card.select_one('[data-marker="item-address"]') or _find_by_class_prefix(card, "geo-root")
+    addr_tag = (card.select_one('[data-marker="item-address"], [data-marker="item-location"], [data-marker="snippetLocation"]')
+                or _find_by_class_prefix(card, "geo-root")
                 or _find_by_class_prefix(card, "geo-address"))
     date_tag = card.select_one('[data-marker="item-date"]')
 
@@ -339,9 +390,9 @@ def photo_urls(raw: list[str]) -> list[str]:
     return out[:MAX_PHOTOS]
 
 
-def item_photos(soup: BeautifulSoup, html: str, main: str | None) -> list[str]:
+def item_photos(soup: BeautifulSoup, datas: list, main: str | None) -> list[str]:
     """Все фото: из данных страницы, а если их нет — из галереи и разметки для поисковиков."""
-    for data in state.blobs(html):
+    for data in datas:
         if found := photo_urls(state.gallery(data)):
             return found
     frames = soup.select('[data-marker*="gallery"] [data-url], [data-marker^="image-frame"][data-url]')
@@ -383,6 +434,10 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
     if not item_id:
         m = re.search(r'"itemId"\s*:\s*(\d{7,12})', html)
         item_id = m.group(1) if m else None
+    datas = list(state.blobs(html))
+    facts = state.item(datas, item_id or "") or {}
+    item_id = item_id or facts.get("id")
+    title = title or clean_text(facts.get("title"), 200)
     if not title and not item_id:
         return None
 
@@ -403,7 +458,7 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
             p.insert_after("\n")
         description = clean_multiline(desc_tag.get_text(), 3500)
     else:
-        description = clean_text(meta("og:description") or meta("description"), 3500)
+        description = clean_multiline(facts.get("description"), 3500) or clean_text(meta("og:description") or meta("description"), 3500)
 
     params: dict[str, str] = {}
     param_items = (soup.select('[data-marker="item-view/item-params"] li')
@@ -432,9 +487,11 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
         seller_block = seller_block.parent
     # «снято с публикации» ищем вне описания: в тексте продавца эти слова ничего не значат
     around = text_without(soup, desc_tag)
-    closed = bool(soup.select_one('[data-marker^="item-view/closed"]')) or bool(CLOSED_RE.search(around[:6000]))
+    closed = bool(soup.select_one('[data-marker^="item-view/closed"]')) or (
+        bool(CLOSED_RE.search(around[:6000])) if facts.get("closed") is None else facts["closed"])
 
     image = meta("og:image") or None
+    price = price or facts.get("price")
     if price is None:  # запасной вариант — JSON-LD
         for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
             try:
@@ -447,22 +504,34 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
                 if price:
                     break
 
+    def views(marker: str, name: str) -> int | None:
+        tag = soup.select_one(f'[data-marker="item-view/{marker}"]')
+        digits = re.sub(r"\D", "", tag.get_text()) if tag else ""
+        return int(digits[:9]) if digits else facts.get(name)
+
+    shots = item_photos(soup, datas, image)
+    date_text = clean_text(date_tag.get_text(" ", strip=True).lstrip("· ") if date_tag else facts.get("date_text"), 60)
+    age = parse_age(date_text)
+    rating = clean_text(rating_tag.get_text(" ", strip=True) if rating_tag else facts.get("seller_rating"), 20)
     return Listing(
         item_id=str(item_id or ""),
         title=title or "Без названия",
         url=normalize_item_url(url) if url else (f"{BASE}/{item_id}" if item_id else ""),
         price=price,
         description=description,
-        address=clean_text(addr_tag.get_text(" ", strip=True) if addr_tag else "", 200),
-        date_text=clean_text(date_tag.get_text(" ", strip=True).lstrip("· ") if date_tag else "", 60),
-        image_url=image,
-        images=item_photos(soup, html, image),
-        seller=clean_text(seller_tag.get_text(" ", strip=True) if seller_tag else "", 80),
-        seller_type=clean_text(seller_label.get_text(" ", strip=True) if seller_label else "", 40),
-        seller_rating=clean_text(rating_tag.get_text(" ", strip=True) if rating_tag else "", 20),
+        address=clean_text(addr_tag.get_text(" ", strip=True) if addr_tag else facts.get("address"), 200),
+        date_text=date_text,
+        image_url=image or next(iter(shots), None),
+        images=shots,
+        seller=clean_text(seller_tag.get_text(" ", strip=True) if seller_tag else facts.get("seller"), 80),
+        seller_type=clean_text(seller_label.get_text(" ", strip=True) if seller_label else facts.get("seller_type"), 40),
+        seller_rating=rating_with_reviews(rating, facts.get("reviews", "")),
         has_delivery=has_delivery,
-        params=params,
+        params=params or facts.get("params") or {},
         is_full=True,
-        seller_id=seller_id_from(seller_block) or (seller_id_from(seller_tag.parent) if seller_tag and seller_tag.parent else ""),
-        closed=closed,
+        seller_id=(seller_id_from(seller_block) or (seller_id_from(seller_tag.parent) if seller_tag and seller_tag.parent else "")
+                   or seller_id_of(facts.get("seller_link", ""))),
+        closed=closed, reserved=facts.get("reserved"),
+        views=views("total-views", "views"), views_today=views("today-views", "views_today"), views_days=age.days if age else None,
+        seller_since=facts.get("seller_since", ""), seller_reply=clean_text(facts.get("seller_reply"), 60),
     )

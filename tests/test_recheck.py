@@ -52,7 +52,7 @@ async def test_pause_during_check_stops_sending(db, bot, fake_session, fetcher, 
     fake_session.clear()
     real = m.load_full
 
-    async def load(url):
+    async def load(url, patient=False):
         await repo.update_search(sid, is_active=False)             # нажали «⏸», пока бот читал первое объявление
         return await real(url)
     monkeypatch.setattr(m, "load_full", load)
@@ -67,7 +67,7 @@ async def test_delete_during_check_is_harmless(db, bot, fake_session, fetcher, c
     m, sid, check = await start(cfg, bot, fetcher, first=[card("9", "iPhone 13 128", 60_000)])
     fake_session.clear()
 
-    async def load(url):
+    async def load(url, patient=False):
         await repo.delete_search(sid)
         raise ConnectionError("нет сети")
     monkeypatch.setattr(m, "load_full", load)
@@ -80,7 +80,7 @@ async def test_error_of_the_old_link_does_not_stop_the_new_one(db, bot, fetcher,
     await repo.update_search(sid, initialized=False)
     stale = await repo.get_search(sid)
 
-    async def get(url, use_cache=True):
+    async def get(url, use_cache=True, patient=False):
         await repo.update_search(sid, url="https://www.avito.ru/all?q=ps5&s=104")
         raise LookupError("Страница не найдена (404)")
     monkeypatch.setattr(fetcher, "get", get)

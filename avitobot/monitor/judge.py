@@ -139,6 +139,8 @@ class Judge:
                 return v
         if s.min_score and v.score and v.score.value < s.min_score:
             v.reason = f"оценка ниже {s.min_score}"
+        elif l.reserved:                              # последним: в остальном подходит — освободится, пришлём
+            v.reason = repo.RESERVED
         return v
 
     def recheck(self, item: Item, card: Listing | None = None) -> Verdict:
@@ -150,8 +152,9 @@ class Judge:
         stored = repo.item_to_listing(item)
         l = stored if card is None else (merge_full(card, stored) if item.is_full else None) or card
         v = self.judge(l, repeat=True, check_words=item.is_full or not self.defer_words, check_age=False)
-        if v.ok and item.skip_reason == repo.GONE:
-            v.reason = repo.GONE
+        freed = card is not None and card.reserved is False
+        if v.ok and (item.skip_reason == repo.GONE or (item.skip_reason == repo.RESERVED and not freed)):
+            v.reason = item.skip_reason
         if not v.ok and item.skip_reason == repo.RESTORED and item.item_id not in self.hidden:
             v.rule = v.reason = ""               # человек сам вернул именно это объявление — фильтры его больше не трогают
         rule = RULE_BY_REASON.get(item.skip_reason.removeprefix(JUNK_MARK).strip(), "")
@@ -169,7 +172,9 @@ def merge_full(card: Listing, full: Listing | None) -> Listing | None:
                    image_url=card.image_url or full.image_url, seller=full.seller or card.seller,
                    seller_type=full.seller_type or card.seller_type, seller_rating=full.seller_rating or card.seller_rating,
                    seller_id=full.seller_id or card.seller_id, params=full.params, specs=card.specs or full.specs,
-                   images=full.images, closed=full.closed, is_full=True)
+                   images=full.images, closed=full.closed, is_full=True, views=full.views, views_today=full.views_today,
+                   seller_since=full.seller_since, seller_reply=full.seller_reply,
+                   reserved=card.reserved if full.reserved is None else full.reserved)
 
 
 def _json(raw: str | None) -> dict:

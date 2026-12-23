@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from html import escape
 
 from . import sites
+from .avito import state
 from .avito.parser import BlockedError, Listing
 from .db import repo
 from .db.models import User
@@ -223,6 +224,10 @@ def dossier(checks: list[SiteCheck], text: str, secrets: list[str]) -> bytes:
             lines += [f"[{c.site}] {c.url}", f"объявление: {c.item_url or '—'}", f"итог: {c.trouble or 'ok'} {c.detail}"]
             lines += [f"  {l.item_id} | {l.title} | {l.price} | {l.address} | {l.date_text} | фото {bool(l.image_url)}"
                       for l in c.listings[:10]]
+            if c.site == "avito":
+                facts = state.item(list(state.blobs(c.pages.get("item", ""))))
+                lines += [f"из данных страницы: объявлений {len(state.offers(c.pages.get('search', '')))}, об объявлении: "
+                          + (", ".join(k for k, v in facts.items() if v not in (None, "", {})) if facts else "ничего")]
             for kind, html in c.pages.items():
                 z.writestr(f"{c.site}_{kind}.html", clean(html))
         z.writestr("report.txt", clean("\n".join(lines)))

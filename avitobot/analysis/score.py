@@ -10,6 +10,7 @@ from datetime import timedelta
 
 from ..avito.parser import Listing
 from .cars import car_facts
+from .facts import profile_months
 from .lang import affirmed, rx
 from .market import Market
 from .text import Analysis, missing_info
@@ -80,6 +81,8 @@ def score_listing(l: Listing, a: Analysis, market: Market | None, age: timedelta
             add(5, f"рейтинг продавца {l.seller_rating}")
         elif 0 < r < 4:
             add(-9, f"рейтинг продавца {l.seller_rating}")
+    if (profile_months(l.seller_since) or 0) >= 36:
+        add(2, f"продавец на сайте с {l.seller_since}")
     if not l.image_url:
         add(-12, "нет фото")
     if l.description and len(l.description) >= 200:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import itertools
@@ -77,6 +78,13 @@ class FakeSession(BaseSession):
 async def db(tmp_path):
     await db_session.init_db(f"sqlite+aiosqlite:///{tmp_path / 'test.sqlite3'}")
     yield
+    # фоновые проверки, которые тест не дождался: оборвать их посреди закрытия соединения — и прогон зависнет
+    left = asyncio.all_tasks() - {asyncio.current_task()}
+    for t in left:
+        if "_terminate" not in getattr(t.get_coro(), "__qualname__", ""):
+            t.cancel()
+    if left:
+        await asyncio.wait(left, timeout=10)
     await db_session.close_db()
 
 
@@ -103,6 +111,7 @@ class FakeFetcher:
         self.pages: dict[str, str] = {}
         self.error: Exception | None = None
         self.requests: list[str] = []
+        self.patient: list[bool] = []
         self.mode = "fake"
         self.stats = {"requests": 0, "ok": 0, "blocked": 0, "errors": 0, "browser": 0, "cache": 0}
         self.last_error = ""
@@ -115,8 +124,9 @@ class FakeFetcher:
                 return ["🟢 без прокси"]
         self.pool = _Pool()
 
-    async def get(self, url: str, use_cache: bool = True) -> str:
+    async def get(self, url: str, use_cache: bool = True, patient: bool = False) -> str:
         self.requests.append(url)
+        self.patient.append(patient)
         if self.error:
             raise self.error
         if url not in self.pages:

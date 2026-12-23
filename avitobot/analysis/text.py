@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from ..avito.parser import Listing
 from ..avito.urls import detect_category
+from .facts import new_profile
 from .lang import affirmed
 
 
@@ -184,6 +185,8 @@ def analyze(listing: Listing, search_url: str | None = None, median_price: int |
                 a.flags.append(why)
     if median_price and listing.price and listing.price < median_price * 0.45:
         a.flags.append("Цена более чем вдвое ниже обычной по этому поиску — будьте осторожны")
+    if median_price and listing.price and listing.price < median_price * 0.8 and new_profile(listing):
+        a.flags.append("Профиль продавца совсем новый и без отзывов, а цена заметно ниже обычной — платите только после осмотра")
     if not listing.description and listing.is_full:
         a.flags.append("Нет описания — расспросите продавца подробнее")
     return a

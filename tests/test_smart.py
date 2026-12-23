@@ -65,7 +65,7 @@ async def test_deep_check_survives_blocking(db, bot, fake_session, fetcher, cfg,
     m, sid, check = await start(cfg, bot, fetcher)
     real = fetcher.get
 
-    async def get(url, use_cache=True):
+    async def get(url, use_cache=True, patient=False):
         if url.startswith(A):
             fetcher.requests.append(url)
             raise BlockedError("Доступ ограничен")
@@ -144,7 +144,7 @@ async def test_edit_during_check_sends_nothing(db, bot, fake_session, fetcher, c
     m, sid, check = await start(cfg, bot, fetcher)
     real = fetcher.get
 
-    async def get(url, use_cache=True):
+    async def get(url, use_cache=True, patient=False):
         await repo.update_search(sid, url="https://www.avito.ru/all?q=ps5&s=104", initialized=False)
         return await real(url, use_cache)
     monkeypatch.setattr(fetcher, "get", get)

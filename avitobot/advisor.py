@@ -62,7 +62,7 @@ async def think(s: Search, user: User, settings) -> Advice | None:
         return await _noisy(s, user, settings, sent, max(1.0, (today - since).total_seconds() / 86400))
     if sent or age < SILENT_AFTER:
         return None
-    rejected = [i for i in items if i.skip_reason and i.skip_reason not in (repo.GONE, repo.RESTORED)]
+    rejected = [i for i in items if i.skip_reason and i.skip_reason not in (repo.GONE, repo.RESERVED, repo.RESTORED)]
     if len(rejected) >= MIN_REJECTED:
         return await _silent(s, user, settings, rejected)
     return _empty(s) if not lately and age >= EMPTY_AFTER and s.last_count < 15 else None

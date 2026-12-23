@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ..avito.parser import Listing
+from .facts import times
 from .lang import affirmed, rx
 from .market import Market
 from .questions import fmt_price, nice_offer
@@ -56,6 +57,10 @@ def bargain(l: Listing, market: Market | None = None, days: int | None = None, f
         if not closed:
             pct += 5 if days >= 30 else 3
         why.append(f"объявление висит уже {days} {_days(days)}")
+    if l.views is not None and l.views_days and l.views_days >= 7 and l.views < 10 * l.views_days:
+        if not closed:
+            pct += 2
+        why.append(f"смотрят редко: {l.views} {times(l.views)} за {l.views_days} {_days(l.views_days)}")
     if first_price and l.price < first_price:
         drop = round((first_price - l.price) / first_price * 100)
         if drop >= 3 and not closed:
@@ -65,6 +70,9 @@ def bargain(l: Listing, market: Market | None = None, days: int | None = None, f
     if l.seller_type.lower().startswith(("компания", "магазин", "дилер", "автосалон")):
         pct = max(2.0, pct - 3)
         why.append("продаёт компания — обычно уступают меньше")
+    if l.views_today and l.views_today >= 100:
+        pct = min(pct, 5)
+        why.append(f"сегодня смотрели уже {l.views_today} {times(l.views_today)} — спрос большой, долго не торгуйтесь")
     if not why:
         why.append("особых поводов для скидки не видно — просите обычные 5–7%")
     pct = max(2.0, min(20.0, pct))

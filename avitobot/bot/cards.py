@@ -7,6 +7,7 @@ from html import escape, unescape
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from ..analysis.facts import seller_facts, views_text
 from ..analysis.market import Market
 from ..analysis.questions import Prepared, compose_message, fmt_price, mask_to_selected
 from ..analysis.score import Score
@@ -59,8 +60,10 @@ def market_line(l: Listing, market: Market | None) -> str:
 
 def card_text(l: Listing, a: Analysis, search_name: str = "", market: Market | None = None,
               kind: str = "new", old_price: int | None = None, max_len: int = 1000, score: Score | None = None) -> str:
-    head = {"new": "🆕", "price": "📉", "link": "🔎"}.get(kind, "🆕")
+    head = {"new": "🆕", "price": "📉", "link": "🔎", "free": "🔓"}.get(kind, "🆕")
     lines = [f"{head} <b>{escape(l.title)}</b>"]
+    if kind == "free":
+        lines.append("<b>Бронь сняли</b> — снова можно купить")
 
     price_line = f"💰 <b>{money(l.price)}</b>"
     if kind == "price" and old_price and l.price:
@@ -212,6 +215,10 @@ def _full_lines(l: Listing, a: Analysis, market: Market | None, score: Score | N
     seller = " · ".join(x for x in (l.seller, l.seller_type, f"рейтинг {l.seller_rating}" if l.seller_rating else "") if x)
     if seller:
         lines.append(f"👤 {escape(seller)}")
+    if about := seller_facts(l):
+        lines.append(f"     {escape(' · '.join(about))}")
+    if seen := views_text(l):
+        lines.append(f"👁 {escape(seen[0].upper() + seen[1:])}")
     if l.has_delivery:
         lines.append("🚚 Можно купить с Авито Доставкой")
     if l.params:

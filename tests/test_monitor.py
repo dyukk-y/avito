@@ -106,6 +106,10 @@ async def test_errors_backoff_and_404(db, bot, fake_session, fetcher, cfg):
     s = await repo.get_search(sid)
     assert s.error_streak == 5 and "ограничил" in s.last_error
     assert (s.next_check_at - s.last_check_at).total_seconds() == 3600
+    assert not any("не удаётся проверить" in t for t in fake_session.texts())      # о блокировке — одно сообщение на сайт, позже
+    await repo.update_search(sid, error_streak=4)
+    fetcher.error = ConnectionError("нет сети")
+    await _check(monitor, sid)
     assert any("не удаётся проверить уже 5 раз" in t for t in fake_session.texts())
 
     fetcher.error = None

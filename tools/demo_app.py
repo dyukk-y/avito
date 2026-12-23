@@ -128,7 +128,8 @@ async def fill() -> None:
     gem = listing(4012399999, "iPhone 13 128 ГБ, зелёный", 37500, "Продаю свой iPhone 13. Состояние идеальное: без сколов и царапин, всегда в чехле и со стеклом. "
                   "Аккумулятор 91%. Не вскрывался и не ремонтировался. Комплект: коробка, кабель, чек. iCloud отвязан, проверка при вас.\n\nПродаю срочно, купил "
                   "новый. Встреча у метро Сокол, вечером или в выходные. Небольшой торг при осмотре.", "phone", address="Москва, Сокол", seller="Марина",
-                  seller_type="Частное лицо", seller_rating="4,9", seller_id="u:demo", date="25 минут назад",
+                  seller_type="Частное лицо", seller_rating="4,9 (37 отзывов)", seller_id="u:demo", date="25 минут назад",
+                  views=64, views_today=64, seller_since="марта 2015", seller_reply="Отвечает около часа",
                   images=[f"/demo/phone/{4012399999 + i}.svg" for i in range(5)],
                   params={"Модель": "iPhone 13", "Встроенная память": "128 ГБ", "Цвет": "Зелёный", "Состояние": "Отличное", "SIM-карты": "SIM + eSIM"})
     await put(phone, gem, 0.4, first=41000, full=True)
@@ -176,7 +177,7 @@ async def fill() -> None:
 class DemoFetcher(FakeFetcher):
     """Любая выдача — правдоподобная страница."""
 
-    async def get(self, url: str, use_cache: bool = True) -> str:
+    async def get(self, url: str, use_cache: bool = True, patient: bool = False) -> str:
         await asyncio.sleep(0.6)
         if "drom.ru" in url:
             return drom_page([drom_card(str(51300000 + i), f"Toyota Camry, {2018 + i % 4}", 1_900_000 + i * 35_000, ["2.5 л", "бензин", "АКПП", f"{90 + i} тыс. км"]) for i in range(18)])

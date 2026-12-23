@@ -15,6 +15,7 @@ from ..avito.parser import (
     Listing,
     clean_multiline,
     clean_text,
+    parse_age,
     parse_price,
     photo_urls,
     seller_id_from,
@@ -173,6 +174,10 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
         seller_type = "Частное лицо"
     closed = bool(CLOSED_RE.search(page_text[:6000]))
 
+    when = re.search(r"Объявление\s*№?\s*\d+\s+от\s+(\d\d\.\d\d\.\d{4})", page_text)
+    date_text = when[1] if when else ""
+    age = parse_age(date_text)
+    seen = re.sub(r"\D", "", _txt(soup.select_one('[data-ftid*="bull-views"]')))
     city = params.pop("Город", "")
     specs = ", ".join(v for k, v in params.items() if k in {"Двигатель", "Коробка передач", "Привод", "Пробег, км", "Пробег"})
     item_id = extract_item_id(url) if url else None
@@ -190,5 +195,6 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
         item_id=item_id or "", title=clean_text(title, 200) or "Автомобиль", url=normalize_item_url(url) if url else "",
         price=price, description=description, address=city, image_url=image, seller_type=seller_type,
         params=params, is_full=True, site="drom", specs=clean_text(specs, 300),
-        seller_id=seller_id_from(seller_block), closed=closed,
+        seller_id=seller_id_from(seller_block), closed=closed, date_text=date_text,
+        views=int(seen[:9]) if seen else None, views_days=age.days if age else None,
     )

@@ -86,7 +86,7 @@ async def cb_full(cb: CallbackQuery, callback_data: ItemCB, user: User, monitor:
         return
     item, search = row
     await cb.answer("⏳ Открываю объявление…")
-    item, warn = await ensure_full(item, monitor)
+    item, warn = await ensure_full(item, monitor, refresh=True)
     listing = repo.item_to_listing(item)
     v = (await Judge.build(search, user, settings)).look(listing)
     text = full_text(listing, v.analysis, v.market, v.score, first_price=item.first_price)

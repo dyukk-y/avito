@@ -11,7 +11,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import prefs as P
 from . import sites
@@ -244,26 +244,44 @@ def merge_words(old: str | None, text: str, reset: bool = False) -> str:
 
 # ------------------------------------------------------------------ объявление
 
-async def ensure_full(item: Item, monitor: Monitor) -> tuple[Item, str]:
-    """Догружает страницу объявления (полное описание, характеристики). Возвращает (item, ошибка)."""
-    if item.is_full:
+async def ensure_full(item: Item, monitor: Monitor, refresh: bool = False) -> tuple[Item, str]:
+    """Догружает страницу объявления (полное описание, характеристики). Возвращает (item, ошибка).
+
+    refresh — если читали давно, перечитать: цена могла измениться, а товар — уйти."""
+    again = item.is_full
+    if again and not (refresh and repo.is_stale(item) and item.skip_reason != repo.GONE):
         return item, ""
+    site = "Дром" if item.item_id.startswith("d") else "Авито"
+    instead = f"показываю, что видел {_ago(item.full_at or item.first_seen)}" if again else "разбор по карточке из выдачи"
     try:
-        full = await asyncio.wait_for(monitor.load_full(item.url), timeout=60)
+        full = await asyncio.wait_for(monitor.load_full(item.url, patient=again), timeout=60)
     except BlockedError:
-        return item, (f"{'Дром' if item.item_id.startswith('d') else 'Авито'} временно ограничил доступ — "
-                      "разбор по карточке из выдачи")
+        return item, f"{site} временно ограничил доступ — {instead}"
     except LookupError:
-        return item, "Объявление, похоже, снято с публикации"
+        await repo.update_item(item.id, skip_reason=repo.GONE)
+        return await _reload(item), "Объявление, похоже, снято с публикации"
     except Exception as exc:
         log.info("Не удалось догрузить %s: %s", item.url, exc)
-        return item, "Не удалось открыть объявление — разбор по карточке из выдачи"
-    if full:
-        await repo.save_full_item(item.id, full)
-        row = await repo.get_item(item.id)
-        if row:
-            return row[0], ""
-    return item, ""
+        return item, f"Не удалось открыть объявление — {instead}"
+    if full and (full.description or full.params or full.closed):         # пустая страница прочитанного не затирает
+        if full.price and item.price and full.price != item.price:
+            await repo.add_price_point(item.item_id, full.price)
+        if not full.closed or not again:
+            await repo.save_full_item(item.id, full)
+        if full.closed:
+            await repo.update_item(item.id, skip_reason=repo.GONE)
+            return await _reload(item), "Объявление снято с публикации"
+    return await _reload(item), ""
+
+
+async def _reload(item: Item) -> Item:
+    row = await repo.get_item(item.id)
+    return row[0] if row else item
+
+
+def _ago(at: datetime) -> str:
+    hours = int((repo.utcnow() - at).total_seconds() // 3600)
+    return "недавно" if hours < 1 else f"{hours} ч назад" if hours < 48 else f"{hours // 24} дн. назад"
 
 
 async def question_set(item: Item, search: Search, user: User):

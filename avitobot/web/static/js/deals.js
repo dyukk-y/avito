@@ -20,7 +20,7 @@ views.deals = () => {
     picked = picked.includes(f) ? picked.filter((x) => x !== f) : [...picked, f].slice(-3); draw();
   } }), picking ? h("div", { class: "pick" }, h("div", { class: "check", "aria-checked": String(picked.includes(f)) }, h("span", { class: "box" }, icon("check")))) : photo(f.img),
   h("div", null, h("b", null, f.title), h("div", { class: "row wrap" }, tag(f.price, false), change(f) < 0 && h("span", { class: "was" }, num(f.first)), change(f) !== 0 && h("span", { class: change(f) < 0 ? "good" : "bad" }, `${change(f) > 0 ? "+" : "−"}${Math.abs(change(f))}%`)),
-    h("p", { class: "note small" }, f.gone ? "Снято с публикации" : [f.target && `жду ${money(f.target)}`, f.remind && `напомню ${when(f.remind)}`, `в сделках с ${day(f.added)}`].filter(Boolean).map((t, i) => (i ? t : cap(t))).join(", ")),
+    h("p", { class: "note small" }, f.gone ? "Снято с публикации" : [f.reserved && "забронировано", f.target && `жду ${money(f.target)}`, f.remind && `напомню ${when(f.remind)}`, `в сделках с ${day(f.added)}`].filter(Boolean).map((t, i) => (i ? t : cap(t))).join(", ")),
     f.note && h("p", { class: "small pre" }, f.note)));
   const draw = () => {
     compare.hidden = items.filter((f) => f.pk).length < 2;
@@ -51,7 +51,7 @@ views.deal = ({ deal }) => {
       if (await attempt(() => api.del(`deals/${f.id}`))) { store.deals--; toast("Убрал из сделок"); back(); }
     }))),
     h("section", { class: "sheet flush" }, h("article", { class: "deal" }, photo(f.img), h("div", null, h("b", null, f.title), h("div", { class: "row wrap" }, tag(f.price, false, "mid"), change(f) < 0 && h("span", { class: "was" }, num(f.first))),
-      h("p", { class: "note small" }, f.gone ? "Снято с публикации" : `Цену проверил ${ago(f.checked)}`))),
+      h("p", { class: "note small" }, f.gone ? "Снято с публикации" : `${f.reserved ? "Забронировано. " : ""}Цену проверил ${ago(f.checked)}`))),
     h("div", { class: "row wrap in" }, f.pk && btn("Разбор и сообщение", () => go("item", { pk: f.pk }), "slim main"), btn("Открыть на сайте", () => openLink(f.url), "slim"))),
     h("section", { class: "sheet" }, h("h2", null, "На каком этапе"), oneOf(store.dict.stages.map((s) => ({ key: s.key, label: s.label })), f.stage, (v) => save({ stage: v }), "Этап")),
     won, look(),

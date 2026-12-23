@@ -22,6 +22,7 @@ from ..analysis import junk as J
 from ..analysis.bargain import bargain
 from ..analysis.cars import DRIVE, FUEL, GEARBOX
 from ..analysis.checklist import CAR_CHECKS, find_vin, kind_of, steps_for
+from ..analysis.facts import seller_facts, views_text
 from ..analysis.price import compute_stats
 from ..analysis.questions import compose_message
 from ..analysis.scam import inspect
@@ -237,9 +238,12 @@ async def item_json(item: Item, search: Search, user: User, ctx: Ctx, warn: str 
         "pk": item.id, "site": listing.site, "title": listing.title, "url": listing.url, "price": listing.price,
         "first": item.first_price, "img": listing.image_url, "photos": listing.images, "place": listing.address, "date": listing.date_text,
         "specs": listing.specs, "text": listing.description, "params": listing.params, "delivery": listing.has_delivery,
-        "seller": {"name": listing.seller, "type": listing.seller_type, "rating": listing.seller_rating, "known": bool(item.seller_id)},
+        "seller": {"name": listing.seller, "type": listing.seller_type, "rating": listing.seller_rating, "known": bool(item.seller_id),
+                   "about": seller_facts(listing)},
+        "views": views_text(listing), "stale": repo.is_stale(item) and item.skip_reason != repo.GONE,
         "seen": ts(item.first_seen), "last": ts(item.last_seen), "full": item.is_full, "warn": warn, "reason": _reason(v.reason),
         "rule": J.RULES[v.rule].label if v.rule else "", "gone": item.skip_reason == repo.GONE,
+        "reserved": v.reason == repo.RESERVED,
         "search": {"id": search.id, "name": plain(search.name)} if search.kind == "search" else None,
         "history": [[ts(at), p] for at, p in await repo.price_history(item.item_id, item.first_seen, item.first_price, item.price)],
         "market": {"median": m.stats.median, "low": m.stats.low, "high": m.stats.high, "count": m.stats.count, "similar": m.similar,
@@ -260,9 +264,9 @@ async def item_open(r: web.Request) -> web.Response:
     user, ctx = _user(r), _ctx(r)
     item, search = await _item(r)
     warn = ""
-    if not item.is_full:
+    if not item.is_full or repo.is_stale(item):
         async with ctx.heavy(user.id):
-            item, warn = await A.ensure_full(item, ctx.monitor)
+            item, warn = await A.ensure_full(item, ctx.monitor, refresh=True)
         ctx.monitor.shelf.forget(search.id)
     return ok(await item_json(item, search, user, ctx, warn))
 
@@ -349,7 +353,8 @@ async def link(r: web.Request) -> web.Response:
 def fav_json(f: Favorite, pk: int | None = None, img: str | None = None) -> dict:
     return {"id": f.id, "pk": pk, "title": f.title, "url": f.url, "price": f.price, "first": f.first_price,
             "img": f.image_url or img, "site": "drom" if f.item_id.startswith("d") else "avito", "stage": f.stage or "watch",
-            "note": f.note or "", "target": f.target_price, "remind": ts(f.remind_at), "gone": f.gone, "added": ts(f.added_at),
+            "note": f.note or "", "target": f.target_price, "remind": ts(f.remind_at), "gone": f.gone, "reserved": bool(f.reserved),
+            "added": ts(f.added_at),
             "checked": ts(f.checked_at), "looked": A.looked_keys(f)}
 
 
@@ -473,7 +478,8 @@ async def search_json(s: Search, user: User, ctx: Ctx) -> dict:
         "id": s.id, "name": plain(s.name), "site": s.site or "avito", "url": s.url, "active": s.is_active, "silent": s.silent,
         "loud_good": s.loud_good,
         "interval": s.interval, "checked": ts(s.last_check_at), "ok_at": ts(s.last_ok_at), "ready": s.initialized,
-        "checking": ctx.monitor.is_checking(s.id), "error": s.last_error if s.error_streak else "", "count": len(now),
+        "checking": ctx.monitor.is_checking(s.id),
+        "error": s.last_error if s.error_streak or "ограничил доступ" in s.last_error else "", "count": len(now),
         "passed": sum(1 for c in now if c.ok), "fresh": sum(1 for c in cards if c.ok and c.new and c.first_seen >= day),
         "median": days[-1].median if days else None, "trend": [d.median for d in days],
         "about": W.price_label(s.min_price, s.max_price) if s.min_price or s.max_price else "", "tip": advice.current(s) is not None,

@@ -16,8 +16,19 @@ views.item = ({ pk }) => {
     let d;
     try { d = await api.get(`items/${pk}`); } catch (e) { fill(node, h("header", { class: "top" }, backBtn(), h("h1", null, "Объявление")), failed(e, load)); return; }
     draw(node, d);
-    if (!d.full && !d.gone) {                       // полное описание подгружаем сами: вопросы и риски видны только в нём
-      try { const full = await api.post(`items/${pk}/open`); if (node.isConnected) draw(node, full, true); } catch (e) {
+    if ((!d.full || d.stale) && !d.gone) {          // полное описание подгружаем сами: вопросы и риски видны только в нём
+      try {
+        const full = await api.post(`items/${pk}/open`), line = node.querySelector(".loading");
+        if (!node.isConnected) return;
+        // читали давно, но ничего не поменялось — экран не перерисовываем: человек мог уже отметить вопросы
+        if (d.stale && line && same(d, full)) {
+          fill(line, h("p", { class: "note" }, full.warn ? `${full.warn}.` : "Проверил сейчас: ещё продаётся, цена та же."));
+          node.querySelector(".about")?.replaceWith(about(full) || "");
+        } else {
+          draw(node, full, true);
+          if (d.stale && d.price && full.price && full.price !== d.price) toast(`Цена изменилась, была ${money(d.price)}`);
+        }
+      } catch (e) {
         const w = node.querySelector(".loading"); if (w) fill(w, h("p", { class: "note" }, e.message));
       }
     }
@@ -25,6 +36,8 @@ views.item = ({ pk }) => {
   load();
   return node;
 };
+
+const plain = (d) => JSON.stringify([d.price, d.gone, d.reason, d.text.replace(/\s+/g, " "), d.params]), same = (a, b) => plain(a) === plain(b);
 
 function draw(node, d, loaded) {
   const y = window.scrollY, sale = isSale({ diff: d.market?.similar ? d.market.diff : null, risk: d.flags.length });
@@ -36,12 +49,13 @@ function draw(node, d, loaded) {
       h("div", { class: "body" }, h("h1", null, d.title),
         h("p", { class: "note" }, [d.specs, d.place, d.date || `увидел ${ago(d.seen)}`].filter(Boolean).join(", ")),
         d.gone && h("p", { class: "bad gap" }, "Снято с публикации"),
-        d.reason && h("div", { class: "row wrap gap" }, h("span", { class: "bad" }, `Отсеяно: ${d.reason}`), !d.gone && btn("Вернуть", (e) => restore(node, d, e.currentTarget), "slim")))),
+        d.reserved && h("p", { class: "note gap" }, "Забронировал другой покупатель. Бронь снимут — пришлю."),
+        d.reason && !d.reserved && h("div", { class: "row wrap gap" }, h("span", { class: "bad" }, `Отсеяно: ${d.reason}`), !d.gone && btn("Вернуть", (e) => restore(node, d, e.currentTarget), "slim")))),
     d.market && h("section", { class: "sheet" }, h("h2", null, d.market.diff === null ? "Сколько просят" : cap(versus(d.market.diff).replace("похожих", d.market.similar ? "похожих" : "остальных"))), gauge(d.market, d.price),
       h("p", { class: "note small" }, d.market.similar ? `Сравнил с ${count(d.market.count, "похожим объявлением", "похожими объявлениями", "похожими объявлениями")}. Половина просит столько, сколько показано синим.`
         : `Точно таких же мало, поэтому сравнил со всей выдачей: ${d.market.count}.`)),
     d.flags.length > 0 && h("section", { class: "sheet" }, h("h2", null, "Осторожно"), h("ul", { class: "alert" }, d.flags.map((t) => h("li", null, t)))),
-    !d.full && !d.gone && !loaded && h("section", { class: "sheet loading" }, wait("Читаю полное описание на сайте…")),
+    (!d.full || d.stale) && !d.gone && !loaded && h("section", { class: "sheet loading" }, wait(d.full ? "Проверяю, не продано ли…" : "Читаю полное описание на сайте…")),
     d.warn && h("section", { class: "sheet note" }, `${d.warn}.`),
     d.score && h("section", { class: "sheet" }, h("h2", null, `Оценка ${d.score.value} из 100, ${d.score.label}`), list(d.score.plus, "check", "good"), list(d.score.minus, "minus", "bad"),
       d.missing.length > 0 && d.full && [h("h3", null, "Продавец не написал"), h("p", { class: "note" }, `${cap(d.missing.join(", "))}. Вопросы об этом уже отмечены ниже.`)]),
@@ -56,11 +70,13 @@ function draw(node, d, loaded) {
 
 function about(d) {
   const params = Object.entries(d.params || {});
-  if (!d.text && !params.length && !d.seller.name) return null;
-  const who = [d.seller.name, d.seller.type, d.seller.rating && `рейтинг ${d.seller.rating}`].filter(Boolean).join(", ");
-  return h("section", { class: "sheet" }, h("h2", null, "Описание"), d.text ? h("p", { class: "pre" }, d.text) : h("p", { class: "note" }, "Описания нет."),
+  if (!d.text && !params.length && !d.seller.name && !d.seller.about.length) return null;
+  const kind = d.seller.type && (d.seller.name ? d.seller.type.charAt(0).toLowerCase() + d.seller.type.slice(1) : d.seller.type);
+  const who = [d.seller.name, kind, d.seller.rating && `рейтинг ${d.seller.rating}`].filter(Boolean).join(", ");
+  return h("section", { class: "sheet about" }, h("h2", null, "Описание"), d.text ? h("p", { class: "pre" }, d.text) : h("p", { class: "note" }, "Описания нет."),
     params.length > 0 && [h("h3", null, "Характеристики"), h("dl", { class: "params" }, params.map(([k, v]) => [h("dt", null, k), h("dd", null, String(v))]))],
-    who && [h("h3", null, "Продавец"), h("p", null, who)], h("p", { class: "note small gap" }, `Впервые увидел ${when(d.seen)}`));
+    (who || d.seller.about.length > 0) && [h("h3", null, "Продавец"), who && h("p", null, who), d.seller.about.length > 0 && h("p", { class: "note" }, cap(d.seller.about.join(", ")))],
+    h("p", { class: "note small gap" }, [`Впервые увидел ${when(d.seen)}`, cap(d.views)].filter(Boolean).join(". ")));
 }
 
 // ---------------------------------------------------------------- сообщение продавцу

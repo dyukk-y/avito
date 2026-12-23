@@ -103,9 +103,11 @@ class Item(Base):
     has_delivery: Mapped[bool] = mapped_column(Boolean, default=False)
     specs: Mapped[str] = mapped_column(String(300), default="")
     seller_type: Mapped[str] = mapped_column(String(40), default="")
-    seller_rating: Mapped[str] = mapped_column(String(20), default="")
+    seller_rating: Mapped[str] = mapped_column(String(40), default="")
+    extra: Mapped[str] = mapped_column(Text, default="")    # JSON: просмотры, давно ли продавец на сайте, как быстро отвечает
     params: Mapped[str] = mapped_column(Text, default="")   # JSON характеристик со страницы объявления
     is_full: Mapped[bool] = mapped_column(Boolean, default=False)
+    full_at: Mapped[datetime | None] = mapped_column(DateTime)            # когда последний раз читали страницу объявления
     first_seen: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     last_seen: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     notified: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -130,6 +132,7 @@ class Favorite(Base):
     first_price: Mapped[int | None] = mapped_column(BigInteger)            # цена, когда добавили
     checked_at: Mapped[datetime | None] = mapped_column(DateTime)          # когда бот последний раз открывал объявление
     gone: Mapped[bool] = mapped_column(Boolean, default=False)             # снято с публикации
+    reserved: Mapped[bool] = mapped_column(Boolean, default=False)         # забронировано
     # Ведение сделки: этап, заметка, желаемая цена, напоминание
     stage: Mapped[str] = mapped_column(String(8), default="watch")         # ключ из avitobot/deals.py
     note: Mapped[str] = mapped_column(Text, default="")
@@ -197,7 +200,7 @@ class Pending(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     item_pk: Mapped[int] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"))
-    kind: Mapped[str] = mapped_column(String(16), default="new")  # new | price
+    kind: Mapped[str] = mapped_column(String(16), default="new")  # new | price | free
     old_price: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 

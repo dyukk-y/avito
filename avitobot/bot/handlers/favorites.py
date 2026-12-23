@@ -127,6 +127,8 @@ def deal_view(f: Favorite, settings: Settings, pk: int | None = None) -> tuple[s
     lines = [f"⭐ <b>{escape(f.title)}</b>", f"💰 <b>{money(f.price)}</b>{price_change(f)}"]
     if f.gone:
         lines.append("⛔ Снято с публикации")
+    elif f.reserved:
+        lines.append("⏳ Забронировано — напишу, если бронь снимут")
     lines.append(f"Этап: <b>{stage_label(f.stage)}</b>")
     if f.target_price:
         lines.append(f"🎯 Жду цену до <b>{money(f.target_price)}</b>")

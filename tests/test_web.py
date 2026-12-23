@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import socket
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -208,6 +209,12 @@ async def test_item_card_message_and_full_page(web, fetcher):
     fetcher.pages[d["url"]] = ITEM_PAGE
     opened = await web("POST", f"items/{pk}/open")
     assert opened["full"] and opened["seller"]["name"] == "Иван" and "аккуратно" in opened["text"] and opened["params"]
+    assert not opened["stale"] and opened["seller"]["about"] == [] and opened["views"] == "" and not opened["reserved"]
+    await repo.update_item(pk, full_at=repo.utcnow() - timedelta(hours=9))
+    assert (await web("GET", f"items/{pk}"))["stale"]
+    fetcher.pages[d["url"]] = ITEM_PAGE.replace("</body>", '<i data-marker="item-view/total-views">1 204 просмотра</i></body>')
+    again = await web("POST", f"items/{pk}/open")
+    assert not again["stale"] and again["views"] == "смотрели 1 204 раза"
     await web("GET", "items/999999999999999999999999", status=404)
 
 
