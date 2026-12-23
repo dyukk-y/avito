@@ -1,6 +1,7 @@
 """Регистрация пользователя, владелец бота и проверка доступа.
 
-* Первый, кто написал боту (если ADMIN_IDS не задан), становится владельцем.
+* Первый, кто написал боту (если ADMIN_IDS не задан), становится владельцем. Если база пропала, а бот уже кому-то
+  принадлежал, — только прежний владелец (см. vault.py).
 * Бот всегда закрытый. Доступ: кнопка «✅ Пустить» в заявке или одноразовая ссылка t.me/<бот>?start=inv_<код>.
 * Отклонённых («🚫 Отклонить») бот полностью игнорирует. Посторонним отвечает не чаще раза в 10 минут.
 """
@@ -12,7 +13,7 @@ from html import escape
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware, Bot
-from aiogram.types import CallbackQuery, Message, TelegramObject
+from aiogram.types import CallbackQuery, InaccessibleMessage, Message, TelegramObject
 
 from ..db import repo
 from ..runtime import Runtime
@@ -36,7 +37,7 @@ class AccessMiddleware(BaseMiddleware):
             return None  # бот работает только в личке
         rt = self.rt
         just_owner = False
-        if not rt.has_owner:
+        if not rt.has_owner and rt.may_own(tg_user.id):
             await rt.claim_owner(tg_user.id)
             just_owner = True
             log.info("Владелец бота: %s (%s)", tg_user.id, tg_user.full_name)
@@ -61,6 +62,9 @@ class AccessMiddleware(BaseMiddleware):
         data["invited"] = invited
         data["rt"] = rt
         if user.is_allowed or is_admin:
+            if isinstance(event, CallbackQuery) and isinstance(event.message, InaccessibleMessage):
+                await event.answer("Это сообщение уже недоступно. Откройте нужное заново из меню", show_alert=True)
+                return None
             waiting = data.get("raw_state") or ""
             if (waiting and not waiting.startswith("Wiz:") and isinstance(event, Message) and event.text
                     and (event.text.startswith("/") or event.text in MENU_BUTTONS)):
@@ -80,7 +84,9 @@ class AccessMiddleware(BaseMiddleware):
                 text = ("🔒 <b>Это закрытый бот.</b>\n"
                         + ("Эта пригласительная ссылка уже использована или устарела. Попросите новую.\n"
                            if bad_invite else "Попросите у владельца пригласительную ссылку.\n")
-                        + "Я передал владельцу вашу заявку.")
+                        + ("Я передал владельцу вашу заявку." if rt.admins else
+                           "\nЕсли это ваш бот, а вы сменили аккаунт Telegram, добавьте на хостинге переменную "
+                           f"<code>ADMIN_IDS={tg_user.id}</code> и перезапустите его."))
                 if rt.settings.CONTACT:
                     text += f"\nКонтакт: {escape(rt.settings.CONTACT)}"
                 await event.answer(text)

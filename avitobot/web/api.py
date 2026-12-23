@@ -21,8 +21,10 @@ from .. import prefs as P
 from ..analysis import junk as J
 from ..analysis.bargain import bargain
 from ..analysis.cars import DRIVE, FUEL, GEARBOX
+from ..analysis.checklist import CAR_CHECKS, find_vin, kind_of, steps_for
 from ..analysis.price import compute_stats
 from ..analysis.questions import compose_message
+from ..analysis.scam import inspect
 from ..analysis.text import missing_info
 from ..avito import urls as av
 from ..avito.parser import BlockedError
@@ -233,7 +235,7 @@ async def item_json(item: Item, search: Search, user: User, ctx: Ctx, warn: str 
     diff = round((listing.price - m.stats.median) / m.stats.median * 100) if m and listing.price else None
     return {
         "pk": item.id, "site": listing.site, "title": listing.title, "url": listing.url, "price": listing.price,
-        "first": item.first_price, "img": listing.image_url, "place": listing.address, "date": listing.date_text,
+        "first": item.first_price, "img": listing.image_url, "photos": listing.images, "place": listing.address, "date": listing.date_text,
         "specs": listing.specs, "text": listing.description, "params": listing.params, "delivery": listing.has_delivery,
         "seller": {"name": listing.seller, "type": listing.seller_type, "rating": listing.seller_rating, "known": bool(item.seller_id)},
         "seen": ts(item.first_seen), "last": ts(item.last_seen), "full": item.is_full, "warn": warn, "reason": _reason(v.reason),
@@ -348,7 +350,7 @@ def fav_json(f: Favorite, pk: int | None = None, img: str | None = None) -> dict
     return {"id": f.id, "pk": pk, "title": f.title, "url": f.url, "price": f.price, "first": f.first_price,
             "img": f.image_url or img, "site": "drom" if f.item_id.startswith("d") else "avito", "stage": f.stage or "watch",
             "note": f.note or "", "target": f.target_price, "remind": ts(f.remind_at), "gone": f.gone, "added": ts(f.added_at),
-            "checked": ts(f.checked_at)}
+            "checked": ts(f.checked_at), "looked": A.looked_keys(f)}
 
 
 @routes.get("/api/deals")
@@ -367,9 +369,34 @@ async def _fav(r: web.Request) -> Favorite:
     return f
 
 
+async def deal_json(f: Favorite, user: User) -> dict:
+    """Сделка целиком: с чек-листом под этот товар, а для машины — с бесплатными базами."""
+    listing, category, row = await A.deal_context(user, f)
+    auto = kind_of(listing, category) == "auto"
+    return {**fav_json(f, row[0].id if row else None, row[0].image_url if row else None),
+            "steps": [{"key": s.key, "text": s.text, "how": s.how} for s in steps_for(listing, category)],
+            "checks": [{"label": label, "url": url} for label, url in CAR_CHECKS] if auto else [], "vin": find_vin(listing) if auto else ""}
+
+
+@routes.get("/api/deals/{id:\\d+}")
+async def deal_view(r: web.Request) -> web.Response:
+    return ok(await deal_json(await _fav(r), _user(r)))
+
+
+@routes.post("/api/scam")
+async def scam(r: web.Request) -> web.Response:
+    """🛡 Похоже ли сообщение продавца на обман."""
+    text = (await body(r)).get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise F.Bad("Вставьте сообщение продавца или ссылку")
+    rep = inspect(text[:4000])
+    return ok({"level": rep.level, "title": rep.title, "advice": rep.advice, "found": [{"what": w, "tip": t} for w, t in rep.found]})
+
+
 @routes.patch("/api/deals/{id:\\d+}")
 async def deal_edit(r: web.Request) -> web.Response:
     f, data, fields = await _fav(r), await body(r), {}
+    user = _user(r)
     if "stage" in data:
         fields["stage"] = F.choice(data["stage"], STAGES, "Этап")
         if fields["stage"] not in ACTIVE:
@@ -383,15 +410,21 @@ async def deal_edit(r: web.Request) -> web.Response:
         if target and f.price and target >= f.price:
             raise F.Bad("Цена уже ниже. Укажите сумму, до которой стоит подождать")
         fields["target_price"] = target
+    if "looked" in data:
+        listing, category, _ = await A.deal_context(user, f)
+        fields["looked"] = ",".join(F.picked(data["looked"], {s.key for s in steps_for(listing, category)}))
     if "remind" in data:
         when = data["remind"]
         fields["remind_at"] = None if when is None else remind_at(
             F.choice(when, REMINDERS, "Напоминание"), datetime.now(_ctx(r).rt.settings.tz)).astimezone(timezone.utc).replace(tzinfo=None)
     if fields:
         await repo.update_favorite(f.id, **fields)
-    fresh = await repo.get_favorite(_user(r).id, f.id)
-    row = (await repo.items_by_ids(_user(r).id, [f.item_id])).get(f.item_id)
-    return ok(fav_json(fresh or f, row[0].id if row else None, row[0].image_url if row else None))
+    fresh = await repo.get_favorite(user.id, f.id) or f
+    out = await deal_json(fresh, user)
+    if fields.get("stage") == "bought" and f.stage != "bought":
+        p = await A.purchase(user, fresh, _ctx(r).rt.settings)
+        out["bought"] = {"saved": p.saved, "versus": p.versus, "searches": [{"id": s.id, "name": plain(s.name)} for s in p.searches[:5]]}
+    return ok(out)
 
 
 @routes.delete("/api/deals/{id:\\d+}")
@@ -438,6 +471,7 @@ async def search_json(s: Search, user: User, ctx: Ctx) -> dict:
     days = await repo.market_days(s.id, 14)
     return {
         "id": s.id, "name": plain(s.name), "site": s.site or "avito", "url": s.url, "active": s.is_active, "silent": s.silent,
+        "loud_good": s.loud_good,
         "interval": s.interval, "checked": ts(s.last_check_at), "ok_at": ts(s.last_ok_at), "ready": s.initialized,
         "checking": ctx.monitor.is_checking(s.id), "error": s.last_error if s.error_streak else "", "count": len(now),
         "passed": sum(1 for c in now if c.ok), "fresh": sum(1 for c in cards if c.ok and c.new and c.first_seen >= day),
@@ -716,7 +750,7 @@ async def site_edit(r: web.Request) -> web.Response:
         new["max_age"] = F.choice(data["max_age"], P.MAX_AGES, "Свежесть")
     if "drop" in data:
         new["drop"] = F.choice(data["drop"], P.DROPS, "Снижение цены")
-    for key in ("silent", "deep"):
+    for key in ("silent", "loud_good", "deep"):
         if key in data:
             new[key] = F.flag(data[key])
     if "stop" in data:

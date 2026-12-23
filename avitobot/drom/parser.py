@@ -10,7 +10,16 @@ import re
 
 from bs4 import BeautifulSoup, Tag
 
-from ..avito.parser import CLOSED_RE, Listing, clean_multiline, clean_text, parse_price, seller_id_from, text_without
+from ..avito.parser import (
+    CLOSED_RE,
+    Listing,
+    clean_multiline,
+    clean_text,
+    parse_price,
+    photo_urls,
+    seller_id_from,
+    text_without,
+)
 from .urls import extract_item_id, normalize_item_url
 
 _HREF_RE = re.compile(r"drom\.ru/.*?/\d{6,12}\.html|^/.*?/\d{6,12}\.html")
@@ -172,7 +181,12 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
     image = meta("og:image") or None
     if image and image.startswith("//"):
         image = "https:" + image
+    shots = [str(t.get("href") or "") for t in soup.select('[data-ftid*="gallery"] a[href]')]
+    shots = [u for u in shots if re.search(r"/photo/|\.(?:jpe?g|webp|png)(?:$|\?)", u, re.I)]
+    if not shots:
+        shots = [str(t.get("data-src") or t.get("src") or "") for t in soup.select('[data-ftid*="gallery"] img')]
     return Listing(
+        images=photo_urls(shots or ([image] if image else [])),
         item_id=item_id or "", title=clean_text(title, 200) or "Автомобиль", url=normalize_item_url(url) if url else "",
         price=price, description=description, address=city, image_url=image, seller_type=seller_type,
         params=params, is_full=True, site="drom", specs=clean_text(specs, 300),

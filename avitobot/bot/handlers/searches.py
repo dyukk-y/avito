@@ -19,7 +19,7 @@ from ...db import repo
 from ...db.models import Search, User
 from ...monitor.filters import parse_price_range, parse_words
 from ...monitor.service import Monitor
-from ...prefs import junk_label, own_rules, search_is_auto, search_spec, site_prefs
+from ...prefs import SOUNDS, junk_label, next_sound, own_rules, search_is_auto, search_spec, site_prefs, sound_fields, sound_of
 from ...runtime import Runtime
 from .. import wizard_logic as W
 from ..callbacks import ItemCB, SearchCB
@@ -80,7 +80,7 @@ def search_text(s: Search) -> str:
     junk = (f"свой — {J.LEVEL_TITLES[J.level_of(s.site or 'avito', own)]}" if own is not None
             else "как в настройках площадки")
     lines.append(f"🧹 Фильтр шлака: {junk}" + (f" · отсеяно {s.junk_total}" if s.junk_total else ""))
-    lines.append(f"⏱ Проверка каждые {fmt_interval(s.interval)}" + (" · 🔕 без звука" if s.silent else ""))
+    lines.append(f"⏱ Проверка каждые {fmt_interval(s.interval)}" + (f" · {SOUNDS[sound_of(s.silent, s.loud_good)]}" if s.silent else ""))
     lines.append(f"\n📈 Проверок: {s.checks} · последняя {_ago(s.last_check_at)} · в выдаче {s.last_count}")
     lines.append(f"🆕 Прислано новых: <b>{s.found}</b>")
     if s.last_error:
@@ -141,7 +141,7 @@ async def add_search(message: Message, user: User, url: str, rt: Runtime) -> Non
     p = site_prefs(user, site, rt.settings)
     interval = max(int(p["interval"]), rt.min_interval)
     search = await repo.create_search(user.id, sites.suggest_name(site, clean), clean, interval, site=site,
-                                      silent=bool(p["silent"]))
+                                      silent=bool(p["silent"]), loud_good=bool(p["loud_good"]))
     await message.answer(
         f"✅ Отслеживание «{escape(search.name)}» добавлено.\n⏳ Сейчас проверю выдачу и запомню текущие объявления — "
         "дальше пришлю только новые.\n\nНастроить фильтры можно кнопками ниже 👇", reply_markup=main_menu())
@@ -202,8 +202,10 @@ async def cb_toggle(cb: CallbackQuery, callback_data: SearchCB, user: User) -> N
 async def cb_silent(cb: CallbackQuery, callback_data: SearchCB, user: User) -> None:
     s = await _own(cb, user, callback_data.id)
     if s:
-        await repo.update_search(s.id, silent=not s.silent)
-        await _render(cb, s.id, "🔔 Уведомления со звуком" if s.silent else "🔕 Уведомления будут приходить без звука")
+        key = next_sound(s.silent, s.loud_good)
+        await repo.update_search(s.id, **sound_fields(key))
+        await _render(cb, s.id, {"all": "🔔 Все уведомления со звуком", "none": "🔕 Уведомления будут приходить без звука",
+                                 "good": "🔔 Звук только у выгодных: дешевле похожих на 10% или с оценкой от 80"}[key])
 
 
 @router.callback_query(SearchCB.filter(F.action == "params"))

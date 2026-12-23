@@ -257,7 +257,6 @@ class Monitor:
         # Лучшие — первыми: их раньше проверим целиком и раньше пришлём
         passed.sort(key=lambda x: -(x[1].score.value if x[1].score else 0))
         in_quiet_now = in_quiet(self.now_local().hour, user.quiet_from, user.quiet_to)
-        mute = bool(search.silent or judge.prefs["silent"])
         overflow: list[Item] = []
         sent_or_queued = 0
         for listing, verdict in passed:
@@ -276,7 +275,7 @@ class Monitor:
             if in_quiet_now:
                 await repo.add_pending(user.id, item.id, "new")
             elif result.sent < MAX_CARDS_PER_CHECK:
-                if await self._deliver(user, item, listing, search, verdict, mute=mute):
+                if await self._deliver(user, item, listing, search, verdict, mute=judge.muted(listing, verdict)):
                     result.sent += 1
                 elif (fresh_user := await repo.get_user(user.id)) is None or fresh_user.is_blocked_bot:
                     break                          # бота заблокировали: остальное найдётся, когда человек вернётся
@@ -290,7 +289,7 @@ class Monitor:
                 for item in overflow:
                     await repo.add_pending(user.id, item.id, "new")
 
-        await self._price_drops(judge, listings, known, result, in_quiet_now, mute)
+        await self._price_drops(judge, listings, known, result, in_quiet_now)
         await repo.touch_items(search.id, [l.item_id for l in listings])      # одна отметка времени на всю выдачу
         junk = sum(n for r, n in result.skipped.items() if r.startswith(JUNK_MARK))
         await repo.finish_check(search.id, url, found=sent_or_queued, junk=junk,
@@ -429,7 +428,7 @@ class Monitor:
     # ------------------------------------------------------------ снижение цены
 
     async def _price_drops(self, judge: Judge, listings: list[Listing], known: dict[str, Item], result: CheckResult,
-                           in_quiet_now: bool, mute: bool) -> None:
+                           in_quiet_now: bool) -> None:
         """Считаем от последней цены, о которой знает пользователь: пять раз по −2% — это тоже −10%."""
         drop_min = int(judge.prefs["drop"]) / 100
         s = judge.search
@@ -468,7 +467,8 @@ class Monitor:
                     if in_quiet_now:
                         await repo.add_pending(judge.user.id, old.id, "price", was)
                     else:
-                        await self._deliver(judge.user, old, shown, s, v, kind="price", old_price=was, mute=mute)
+                        await self._deliver(judge.user, old, shown, s, v, kind="price", old_price=was,
+                                            mute=judge.muted(l, v))
                     continue
                 if not old.notified:                     # не подошло и после снижения — запомним почему
                     await repo.update_item(old.id, skip_reason=v.reason[:80])
@@ -555,7 +555,7 @@ class Monitor:
                         mute: bool | None = None, score: Score | None = None) -> bool:
         from ..analysis.text import analyze
         a = analyze(listing, search.url or listing.url, market.stats.median if market and market.similar else None)
-        kb = card_keyboard(item.id, listing.url, app_url=self.settings.app_url)
+        kb = card_keyboard(item.id, listing.url, app_url=self.settings.app_url, photos=len(listing.images))
         silent = bool(search.silent) if mute is None else mute
         texts = dict(search_name=search.name, market=market, kind=kind, old_price=old_price, score=score)
         if user.show_photos and listing.image_url:
@@ -645,8 +645,9 @@ class Monitor:
             judge = judges[search.id]
             if item.item_id not in judge.hidden:         # скрыли, пока ждало в очереди
                 listing = repo.item_to_listing(item)
-                await self._deliver(user, item, listing, search, judge.look(listing), kind=p.kind, old_price=p.old_price,
-                                    mute=bool(search.silent or judge.prefs["silent"]), queued=True)
+                v = judge.look(listing)
+                await self._deliver(user, item, listing, search, v, kind=p.kind, old_price=p.old_price,
+                                    mute=judge.muted(listing, v), queued=True)
             await repo.delete_pending([p.id])
 
     @staticmethod

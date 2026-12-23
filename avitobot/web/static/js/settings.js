@@ -1,4 +1,4 @@
-import { h, fill, btn, field, iconBtn, oneOf, seg, select, toast, toggle } from "./dom.js";
+import { h, fill, btn, field, iconBtn, oneOf, seg, select, sound, toast, toggle } from "./dom.js";
 import { cap, count, every } from "./fmt.js";
 import { attempt, store, views } from "./app.js";
 import * as api from "./api.js";
@@ -33,7 +33,7 @@ views.settings = () => {
         h("details", { class: "more", open: true }, h("summary", null, "Для новых отслеживаний"),
           field(site === "drom" ? "Регион" : "Город", select([{ key: null, label: "Спрашивать каждый раз" }, ...(p.city !== null && !store.dict.cities[site].some((c) => c.key === p.city) ? [{ key: p.city, label: p.place }] : []), ...store.dict.cities[site]], p.city, (v) => own({ city: v }, true))),
           field("Проверять", select(store.dict.intervals.filter((n) => n >= store.limits.interval).map((n) => ({ key: n, label: cap(every(n)) })), p.interval, (v) => own({ interval: v }, true))),
-          h("div", { class: "gap" }), toggle("Без звука", "", p.silent, (v) => own({ silent: v }, true)))),
+          h("h3", null, "Звук уведомлений"), sound(p, (v) => own(v, true)), h("p", { class: "note small gap" }, "Выгодные — дешевле похожих на 10% или с оценкой от 80."))),
       h("section", { class: "sheet" }, h("h2", null, "Уведомления"), toggle("Тихие часы", "Ночью объявления копятся и приходят утром одной сводкой", !!s.quiet, (on) => common({ quiet: on ? [23, 8] : null })),
         s.quiet && h("div", { class: "two" }, field("С", select(HOURS, s.quiet[0], (v) => common({ quiet: [v, s.quiet[1]] }))), field("До", select(HOURS, s.quiet[1], (v) => common({ quiet: [s.quiet[0], v] })))),
         toggle("Сводка дня", "Раз в сутки: сколько нового и лучшее за день", s.digest !== null, (on) => common({ digest: on ? 20 : null })), s.digest !== null && field("Во сколько", select(HOURS, s.digest, (v) => common({ digest: v }))),

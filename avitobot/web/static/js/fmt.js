@@ -4,7 +4,8 @@ export const money = (n) => (n ? `${nf.format(n)}\u00a0₽` : "цена не у�
 /** Три значащие цифры: медиана 13 852 ₽ — ложная точность. */
 export const neat = (n) => { if (!n) return n; const p = 10 ** Math.max(0, Math.floor(Math.log10(n)) - 2); return Math.round(n / p) * p; };
 const trim = (x, d) => x.toFixed(d).replace(/\.?0+$/, "").replace(".", ",");
-export const short = (n) => (n >= 1e6 ? `${trim(n / 1e6, 2)}\u00a0млн` : n >= 1e4 ? `${trim(n / 1e3, n < 1e5 ? 1 : 0)}\u00a0тыс` : nf.format(n));
+/** Коротко для графиков; top — самое большое число рядом: «9 тыс» и «11 тыс», а не «9 000» и «11 тыс». */
+export const short = (n, top = n) => (top >= 1e6 ? `${trim(n / 1e6, 2)}\u00a0млн` : top >= 1e4 ? `${trim(n / 1e3, top < 1e5 ? 1 : 0)}\u00a0тыс` : nf.format(n));
 export const plural = (n, one, few, many) => {
   const a = Math.abs(n) % 100, b = a % 10;
   return a > 10 && a < 20 ? many : b === 1 ? one : b > 1 && b < 5 ? few : many;

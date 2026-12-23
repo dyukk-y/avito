@@ -51,6 +51,7 @@ class Search(Base):
     # Фильтры по автомобилю (JSON): год, пробег, коробка, топливо, привод, «без битых»
     car_filters: Mapped[str] = mapped_column(Text, default="")
     silent: Mapped[bool] = mapped_column(Boolean, default=False)       # уведомления без звука
+    loud_good: Mapped[bool] = mapped_column(Boolean, default=False)    # …кроме выгодных: они со звуком
     # Свой набор правил фильтра шлака (JSON-список); пусто — как в профиле площадки
     junk: Mapped[str] = mapped_column(Text, default="")
     junk_total: Mapped[int] = mapped_column(Integer, default=0)        # сколько шлака отсеяно за всё время
@@ -96,6 +97,7 @@ class Item(Base):
     address: Mapped[str] = mapped_column(String(255), default="")
     date_text: Mapped[str] = mapped_column(String(64), default="")
     image_url: Mapped[str | None] = mapped_column(Text)
+    images: Mapped[str] = mapped_column(Text, default="")   # JSON: все фото со страницы объявления
     seller: Mapped[str] = mapped_column(String(128), default="")
     has_delivery: Mapped[bool] = mapped_column(Boolean, default=False)
     specs: Mapped[str] = mapped_column(String(300), default="")
@@ -132,6 +134,7 @@ class Favorite(Base):
     note: Mapped[str] = mapped_column(Text, default="")
     target_price: Mapped[int | None] = mapped_column(BigInteger)
     remind_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    looked: Mapped[str] = mapped_column(Text, default="")                  # что уже проверили на встрече: ключи шагов через запятую
     image_url: Mapped[str | None] = mapped_column(Text)
 
 

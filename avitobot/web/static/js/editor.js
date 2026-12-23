@@ -1,5 +1,5 @@
 // Создание и настройка отслеживания: одна форма, наверху — фраза обычными словами, внизу — что получится.
-import { h, fill, add, amount, btn, busy, field, iconBtn, manyOf, oneOf, seg, select, tag, toast, toggle, wait } from "./dom.js";
+import { h, fill, add, amount, btn, busy, field, iconBtn, manyOf, oneOf, seg, select, sound, tag, toast, toggle, wait } from "./dom.js";
 import { ads, cap, every, money, neat, num } from "./fmt.js";
 import { attempt, back, backBtn, failed, go, store, syncNav, tab, views } from "./app.js";
 import * as api from "./api.js";
@@ -146,9 +146,9 @@ function editor(start, { both, search }) {
       toggle("Только частные продавцы", "", d.private, set("private")), toggle("С Авито Доставкой", "", d.delivery, set("delivery")),
       toggle("Искать только в названиях", "Точнее, но часть объявлений потеряется", d.title_only, set("title_only")),
       !isCar(d) && toggle("Только эта версия", "Ищете iPhone 13 — не присылать 13 Pro и 13 mini", d.exact, set("exact")))]);
-  const noticeSheet = () => part("notice", "Уведомления", () => cap(every(d.interval)) + (d.silent ? ", без звука" : ""),
+  const noticeSheet = () => part("notice", "Уведомления", () => cap(every(d.interval)) + (!d.silent ? "" : d.loud_good ? ", звук у выгодных" : ", без звука"),
     field("Проверять", select(store.dict.intervals.filter((n) => n >= store.limits.interval || n === d.interval).map((n) => ({ key: n, label: cap(every(n)) })), d.interval, set("interval"))),
-    h("div", { class: "gap" }), toggle("Без звука", "Придут, но не отвлекут", d.silent, set("silent")),
+    h("h3", null, "Звук"), sound(d, (v) => { d.loud_good = v.loud_good; set("silent")(v.silent); }), h("p", { class: "note small gap" }, "Выгодные — дешевле похожих на 10% или с оценкой от 80."),
     field("Название", h("input", { class: "input", value: d.name || "", placeholder: d.auto_name, maxlength: 60, oninput: (e) => set("name")(e.target.value) })));
 
   const save = btn(search ? "Сохранить" : "Начать следить", async () => {

@@ -127,6 +127,7 @@ async def fill() -> None:
                   "Аккумулятор 91%. Не вскрывался и не ремонтировался. Комплект: коробка, кабель, чек. iCloud отвязан, проверка при вас.\n\nПродаю срочно, купил "
                   "новый. Встреча у метро Сокол, вечером или в выходные. Небольшой торг при осмотре.", "phone", address="Москва, Сокол", seller="Марина",
                   seller_type="Частное лицо", seller_rating="4,9", seller_id="u:demo", date="25 минут назад",
+                  images=[f"/demo/phone/{4012399999 + i}.svg" for i in range(5)],
                   params={"Модель": "iPhone 13", "Встроенная память": "128 ГБ", "Цвет": "Зелёный", "Состояние": "Отличное", "SIM-карты": "SIM + eSIM"})
     await put(phone, gem, 0.4, first=41000, full=True)
     await repo.add_price_point(gem.item_id, 39500)

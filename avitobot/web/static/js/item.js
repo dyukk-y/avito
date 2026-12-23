@@ -1,9 +1,11 @@
-import { h, fill, add, btn, busy, checkbox, copy, dialog, icon, iconBtn, isSale, menu, photo, seg, tag, toast, wait } from "./dom.js";
+import { h, fill, add, btn, busy, checkbox, copy, dialog, icon, iconBtn, isSale, menu, seg, tag, toast, wait } from "./dom.js";
 import { ago, cap, count, money, num, siteName, versus, when } from "./fmt.js";
 import { attempt, back, backBtn, failed, go, store, views } from "./app.js";
 import * as api from "./api.js";
 import { gauge, priceSteps } from "./charts.js";
 import { star } from "./feed.js";
+import { gallery } from "./gallery.js";
+import { safety } from "./safety.js";
 import { buzz, openLink } from "./tg.js";
 
 const list = (items, pic, cls) => h("ul", { class: "pros" }, items.map((t) => h("li", null, (() => { const i = icon(pic); i.classList.add(cls); return i; })(), cap(t))));
@@ -29,7 +31,7 @@ function draw(node, d, loaded) {
   const write = h("section", { class: "sheet", id: "write" });
   fill(node,
     h("header", { class: "top" }, backBtn(), h("span", { class: "grow note" }, d.search ? d.search.name : `${siteName[d.site]}, по ссылке`), iconBtn("dots", "Ещё", () => more(d))),
-    h("section", { class: "shelf" }, photo(d.img, d.title), h("div", { class: "rail" }),
+    h("section", { class: "shelf" }, gallery(d.photos, d.title), h("div", { class: "rail" }),
       h("div", { class: "hang" }, tag(d.price, sale, "big"), d.first > d.price && h("span", { class: "was" }, num(d.first))),
       h("div", { class: "body" }, h("h1", null, d.title),
         h("p", { class: "note" }, [d.specs, d.place, d.date || `увидел ${ago(d.seen)}`].filter(Boolean).join(", ")),
@@ -45,7 +47,7 @@ function draw(node, d, loaded) {
       d.missing.length > 0 && d.full && [h("h3", null, "Продавец не написал"), h("p", { class: "note" }, `${cap(d.missing.join(", "))}. Вопросы об этом уже отмечены ниже.`)]),
     write,
     d.history.length > 1 && h("section", { class: "sheet" }, h("h2", null, "Как менялась цена"), priceSteps(d.history)),
-    about(d),
+    about(d), safety(),
     h("div", { class: "dock" }, h("div", null, btn("Написать продавцу", () => write.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }), "main"),
       iconBtn("open", "Открыть на сайте", () => openLink(d.url)), star({ pk: d.pk, fav: !!d.fav }, (f) => { d.fav = f; }))));
   writer(write, d);

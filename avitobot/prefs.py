@@ -26,6 +26,7 @@ def defaults(site: str, settings: Settings, user: User | None = None) -> dict:
         "max_age": settings.MAX_ITEM_AGE_HOURS if site == "avito" else max(settings.MAX_ITEM_AGE_HOURS, 48),
         "drop": 3 if (user is None or user.notify_price_drop) else 0,
         "silent": False,
+        "loud_good": False,                             # …но выгодные — со звуком
         "stop": "",
         "deep": True,                                   # 🔬 открывать объявление и проверять полный текст
     }
@@ -74,6 +75,28 @@ def with_pref(user: User, site: str, key: str, value) -> str:
     data = _stored(user)
     data.setdefault(site, {})[key] = value
     return json.dumps(data, ensure_ascii=False)
+
+
+# --------------------------------------------------------------- звук уведомлений
+
+SOUNDS = {"all": "🔔 Со звуком", "good": "🔔 Звук у выгодных", "none": "🔕 Без звука"}
+
+
+def sound_of(silent: bool, loud_good: bool) -> str:
+    return "all" if not silent else ("good" if loud_good else "none")
+
+
+def sound_fields(key: str) -> dict[str, bool]:
+    return {"silent": key != "all", "loud_good": key == "good"}
+
+
+def next_sound(silent: bool, loud_good: bool) -> str:
+    keys = list(SOUNDS)
+    return keys[(keys.index(sound_of(silent, loud_good)) + 1) % len(keys)]
+
+
+def is_muted(silent: bool, loud_good: bool, good: bool) -> bool:
+    return bool(silent and not (loud_good and good))
 
 
 # --------------------------------------------------------------- фильтр шлака для отслеживания

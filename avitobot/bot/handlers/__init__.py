@@ -1,9 +1,9 @@
 from aiogram import Router
 
-from . import admin, favorites, home, items, profiles, searches, settings, start, wizard
+from . import admin, favorites, home, items, profiles, safety, searches, settings, start, wizard
 
 ROUTERS = (admin.router, start.router, home.router, wizard.router, settings.router, profiles.router, searches.router,
-           favorites.router, items.router)
+           favorites.router, safety.router, items.router)
 
 
 def build_router() -> Router:

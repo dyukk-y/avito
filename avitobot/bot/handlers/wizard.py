@@ -216,7 +216,7 @@ def render(d: dict, step: str, rt: Runtime) -> tuple[str, InlineKeyboardMarkup]:
         kb.row(InlineKeyboardButton(text="— Как часто проверять —", callback_data=WZ(a="noop").pack()))
         for i in range(0, len(ints), 4):
             kb.row(*ints[i:i + 4])
-        kb.row(_b("🔕 Без звука" if d.get("silent") else "🔔 Со звуком", "silent"),
+        kb.row(_b(P.SOUNDS[P.sound_of(bool(d.get("silent")), bool(d.get("loud_good")))], "silent"),
                _b("🧹 Шлак: " + junk_draft_label(d), "junk"))
         if quick.is_car_draft(d) and not d.get("edit_id"):
             other = "Дроме" if d.get("site") == "avito" else "Авито"
@@ -292,7 +292,7 @@ async def edit_search_wizard(message: Message, state: FSMContext, rt: Runtime, u
     if not d:  # поиск по вставленной ссылке
         d = {"site": search.site or "avito", "manual_url": search.url, "pmin": search.min_price,
              "pmax": search.max_price, "stop": [], "car": W.from_json(search.car_filters)}
-    d.update(edit_id=search.id, interval=search.interval, silent=search.silent, below=search.below_market,
+    d.update(edit_id=search.id, interval=search.interval, silent=search.silent, loud_good=search.loud_good, below=search.below_market,
              _seen_confirm=True)
     d.pop("name", None)
     if not W.auto_name(d, search.name):          # своё название не трогаем, а «… до 50 тыс» обновится вместе с ценой
@@ -432,7 +432,7 @@ async def cb_wizard(cb: CallbackQuery, callback_data: WZ, state: FSMContext, rt:
         d["interval"] = max(int(v), rt.min_interval)
         goto = "confirm"
     elif a == "silent":
-        d["silent"] = not d.get("silent")
+        d.update(P.sound_fields(P.next_sound(bool(d.get("silent")), bool(d.get("loud_good")))))
         goto = "confirm"
     elif a == "junk":
         cur = d.get("junk") or ""

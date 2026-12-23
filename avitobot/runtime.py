@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -17,6 +19,14 @@ from .db import repo
 class Runtime:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.on_proxies_changed = None   # колбэк: обновить пул прокси в загрузчике
+        self.on_mode_changed = None
+        self.on_owner = None             # колбэк: запомнить владельца и на стороне Telegram
+        self.expected_owner = ""         # отпечаток прежнего владельца, если база пропала (см. vault.py)
+        self._defaults()
+
+    def _defaults(self) -> None:
+        settings = self.settings
         self.owner_id: int | None = None
         self.admins: set[int] = set(settings.admin_ids)
         self.is_private: bool = True     # бот всегда закрытый: только владелец, админы и приглашённые
@@ -26,8 +36,6 @@ class Runtime:
         self.max_searches: int = settings.MAX_SEARCHES_PER_USER
         self.invites: dict[str, int] = {}    # одноразовые приглашения: код → срок действия (unix time)
         self.banned: set[int] = set()        # отклонённые: бот их полностью игнорирует
-        self.on_proxies_changed = None   # колбэк: обновить пул прокси в загрузчике
-        self.on_mode_changed = None
 
     async def load(self) -> None:
         kv = await repo.kv_all()
@@ -49,6 +57,15 @@ class Runtime:
         if "banned" in kv:
             self.banned = {int(x) for x in json.loads(kv["banned"])}
 
+    async def reload(self) -> None:
+        """База сменилась под ногами (восстановили из копии): всё читаем заново."""
+        self._defaults()
+        await self.load()
+        if self.on_proxies_changed:
+            self.on_proxies_changed(self.proxies)
+        if self.on_mode_changed:
+            self.on_mode_changed(self.fetch_mode)
+
     # ------------------------------------------------------------ владелец и доступ
 
     def is_admin(self, user_id: int) -> bool:
@@ -58,10 +75,24 @@ class Runtime:
     def has_owner(self) -> bool:
         return self.owner_id is not None or bool(self.settings.admin_ids)
 
+    @property
+    def home_chat(self) -> int | None:
+        """Кому бот пишет о себе самом: владельцу, а если его назначили через ADMIN_IDS — первому из списка."""
+        return self.owner_id or min(self.settings.admin_ids, default=None)
+
+    def fingerprint(self, user_id: int) -> str:
+        return hmac.new(self.settings.BOT_TOKEN.encode(), str(user_id).encode(), hashlib.sha256).hexdigest()[:16]
+
+    def may_own(self, user_id: int) -> bool:
+        """Базы нет, но бот уже кому-то принадлежал: владельцем станет только тот же человек."""
+        return not self.expected_owner or hmac.compare_digest(self.expected_owner, self.fingerprint(user_id))
+
     async def claim_owner(self, user_id: int) -> None:
         self.owner_id = user_id
         self.admins.add(user_id)
         await repo.kv_set("owner_id", str(user_id))
+        if self.on_owner:
+            await self.on_owner(user_id)
 
     async def set_admin(self, user_id: int, value: bool) -> None:
         if value:

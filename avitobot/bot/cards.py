@@ -115,7 +115,8 @@ def _cut(text: str, n: int) -> str:
     return text if len(text) <= n else text[:n].rsplit(" ", 1)[0] + "…"
 
 
-def card_keyboard(pk: int, url: str, in_favorites: bool = False, full: bool = False, app_url: str = "") -> InlineKeyboardMarkup:
+def card_keyboard(pk: int, url: str, in_favorites: bool = False, full: bool = False, app_url: str = "",
+                  photos: int = 0) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="🔗 Открыть на Дроме" if "drom.ru" in url else "🔗 Открыть на Авито", url=url),
            InlineKeyboardButton(text="💬 Вопросы продавцу", callback_data=ItemCB(action="q", pk=pk).pack()))
@@ -127,8 +128,13 @@ def card_keyboard(pk: int, url: str, in_favorites: bool = False, full: bool = Fa
     else:
         row.append(InlineKeyboardButton(text="🤝 Торг", callback_data=ItemCB(action="deal", pk=pk).pack()))
     kb.row(*row)
+    last = []
+    if photos > 1:
+        last.append(InlineKeyboardButton(text=f"📷 Все фото ({photos})", callback_data=ItemCB(action="photos", pk=pk).pack()))
     if app_url:
-        kb.row(InlineKeyboardButton(text="📱 Открыть в приложении", web_app=WebAppInfo(url=f"{app_url}?item={pk}")))
+        last.append(InlineKeyboardButton(text="📱 В приложении", web_app=WebAppInfo(url=f"{app_url}?item={pk}")))
+    if last:
+        kb.row(*last)
     return kb.as_markup()
 
 

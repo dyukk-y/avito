@@ -14,7 +14,7 @@ from ..avito.parser import Listing, parse_age
 from ..config import Settings
 from ..db import repo
 from ..db.models import Item, Search, User
-from ..prefs import search_is_auto, search_query, search_rules, search_spec, site_prefs
+from ..prefs import is_muted, search_is_auto, search_query, search_rules, search_spec, site_prefs
 from .filters import parse_words, passes
 
 JUNK_MARK = "🧹"
@@ -94,6 +94,15 @@ class Judge:
         score = score_listing(l, a, market, parse_age(l.date_text, self.now), self.now.year)
         return Verdict(score=score, market=market, analysis=a)
 
+    def muted(self, l: Listing, v: Verdict) -> bool:
+        """Прислать без звука? «Звук у выгодных» — ради заметно дешёвых и лучших, если к ним нет вопросов."""
+        good = False
+        if not (v.analysis and v.analysis.flags):
+            cheap = bool(l.price and v.market and v.market.similar and l.price <= v.market.stats.median * 0.9)
+            good = cheap or bool(v.score and v.score.value >= 80)
+        s, p = self.search, self.prefs
+        return is_muted(s.silent, s.loud_good, good) or is_muted(p["silent"], p["loud_good"], good)
+
     def judge(self, l: Listing, repeat: bool = False, check_words: bool = True, check_age: bool = True) -> Verdict:
         """repeat=True — объявление уже знакомо (второй взгляд, снижение цены): повторы не проверяем."""
         v = self.look(l)
@@ -160,7 +169,7 @@ def merge_full(card: Listing, full: Listing | None) -> Listing | None:
                    image_url=card.image_url or full.image_url, seller=full.seller or card.seller,
                    seller_type=full.seller_type or card.seller_type, seller_rating=full.seller_rating or card.seller_rating,
                    seller_id=full.seller_id or card.seller_id, params=full.params, specs=card.specs or full.specs,
-                   closed=full.closed, is_full=True)
+                   images=full.images, closed=full.closed, is_full=True)
 
 
 def _json(raw: str | None) -> dict:

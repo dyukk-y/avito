@@ -26,7 +26,7 @@ from .bot import quick
 from .bot import wizard_logic as W
 from .config import Settings
 from .db import repo
-from .db.models import Item, Search, User
+from .db.models import Favorite, Item, Search, User
 from .monitor.filters import parse_words
 from .monitor.judge import JUNK_MARK, Judge, Verdict
 from .monitor.service import CheckResult, Monitor
@@ -57,7 +57,8 @@ def profile_junk(d: dict, user: User, settings: Settings) -> None:
 def apply_profile(d: dict, user: User, rt: Runtime, site: str) -> dict:
     """Черновик с личными настройками площадки: интервал, звук, город — если пользователь не указал свои."""
     p = P.site_prefs(user, site, rt.settings)
-    out = {**W.new_draft(max(int(p["interval"]), rt.min_interval)), "silent": bool(p["silent"]), **d, "site": site}
+    out = {**W.new_draft(max(int(p["interval"]), rt.min_interval)), "silent": bool(p["silent"]),
+           "loud_good": bool(p["loud_good"]), **d, "site": site}
     key = "region" if site == "drom" else "city"
     if key not in out and p["city"] is not None:
         out[key] = (int(p["city"]) or None) if site == "drom" else p["city"]
@@ -105,7 +106,7 @@ def load_filters(d: dict, search: Search) -> None:
 def draft_of(s: Search) -> dict:
     """Отслеживание → черновик, который можно править и сохранить обратно."""
     d = W.from_json(s.spec) or {"site": s.site, "manual_url": s.url, "stop": []}
-    d.update(pmin=s.min_price, pmax=s.max_price, interval=s.interval, below=s.below_market, silent=s.silent,
+    d.update(pmin=s.min_price, pmax=s.max_price, interval=s.interval, below=s.below_market, silent=s.silent, loud_good=s.loud_good,
              car=W.from_json(s.car_filters))
     load_filters(d, s)
     return d
@@ -124,7 +125,7 @@ def draft_fields(d: dict) -> dict:
     return dict(url=W.build_url(d), name=W.default_name(d), spec="" if d.get("manual_url") else W.to_json(d),
                 min_price=d.get("pmin"), max_price=d.get("pmax"), include_words=(d.get("include") or "")[:WORDS_LIMIT],
                 exclude_words=W.exclude_words(d), below_market=d.get("below", 0), min_score=d.get("min_score", 0),
-                silent=bool(d.get("silent")), car_filters=W.to_json(car) if car else "", junk=junk)
+                silent=bool(d.get("silent")), loud_good=bool(d.get("loud_good")), car_filters=W.to_json(car) if car else "", junk=junk)
 
 
 async def create_searches(user: User, d: dict, rt: Runtime) -> list[tuple[Search, dict]]:
@@ -306,6 +307,40 @@ async def judge_for(item: Item, search: Search, user: User, settings: Settings) 
     if search.kind != "search":
         source = await repo.find_in_searches(user.id, item.item_id) or search
     return await Judge.build(source, user, settings, [item.item_id])
+
+
+async def deal_context(user: User, f: Favorite) -> tuple[Listing, str, tuple[Item, Search] | None]:
+    """Что известно о товаре сделки: (данные, категория, запись в базе). Из базы его могли уже вычистить — тогда по названию."""
+    row = (await repo.items_by_ids(user.id, [f.item_id])).get(f.item_id)
+    site = "drom" if f.item_id.startswith("d") else "avito"
+    listing = repo.item_to_listing(row[0]) if row else Listing(f.item_id, f.title, f.url, f.price, site=site)
+    return listing, analyze(listing, (row[1].url if row else "") or listing.url).category, row
+
+
+def looked_keys(f: Favorite) -> list[str]:
+    return [k for k in (f.looked or "").split(",") if k]
+
+
+@dataclass
+class Purchase:
+    """Итог сделки: сколько вышло сэкономить и что теперь можно не искать."""
+    saved: int = 0
+    versus: str = ""               # с чем сравнили
+    searches: list[Search] = field(default_factory=list)
+
+
+async def purchase(user: User, f: Favorite, settings: Settings) -> Purchase:
+    out = Purchase(searches=await repo.searches_with(user.id, f.item_id))
+    if not f.price:
+        return out
+    row = (await repo.items_by_ids(user.id, [f.item_id])).get(f.item_id)
+    if row:
+        m = (await judge_for(*row, user, settings)).market(repo.item_to_listing(row[0]))
+        if m and m.similar and m.stats.median > f.price:
+            out.saved, out.versus = m.stats.median - f.price, "чем обычно просят за такой же"
+    if not out.saved and f.first_price and f.first_price > f.price:
+        out.saved, out.versus = f.first_price - f.price, "чем просили сначала"
+    return out
 
 
 def days_seen(item: Item) -> int:

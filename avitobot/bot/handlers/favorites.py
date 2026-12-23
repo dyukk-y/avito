@@ -12,15 +12,16 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from ...actions import days_seen, judge_for
+from ...actions import days_seen, deal_context, judge_for, looked_keys, purchase, set_running
 from ...analysis.bargain import bargain
+from ...analysis.checklist import CAR_CHECKS, find_vin, steps_for
 from ...config import Settings
 from ...db import repo
 from ...db.models import Favorite, Item, Search, User
 from ...deals import ACTIVE, REMINDERS, STAGES, remind_at, stage_label
 from ...monitor.filters import parse_price_range
 from ...runtime import Runtime
-from ..callbacks import DealCB, FavCB, ItemCB
+from ..callbacks import DealCB, FavCB, ItemCB, SafeCB
 from ..cards import COPY_LIMIT, fit, money
 from ..keyboards import BTN_FAV, MENU_BUTTONS, cancel_menu, main_menu
 from .home import app_button
@@ -99,8 +100,17 @@ async def cmd_favorites(message: Message, user: User, rt: Runtime, state: FSMCon
 
 
 @router.callback_query(FavCB.filter())
-async def cb_old_fav(cb: CallbackQuery, callback_data: FavCB, user: User, rt: Runtime) -> None:
-    """«Убрать снятые» и крестики на списках прошлых версий."""
+async def cb_fav_action(cb: CallbackQuery, callback_data: FavCB, user: User, rt: Runtime, settings: Settings) -> None:
+    """«⭐ Открыть сделку» под уведомлением, «Убрать снятые» и крестики на списках прошлых версий."""
+    if callback_data.action == "open":
+        f = await repo.get_favorite(user.id, callback_data.id)
+        if f is None:
+            await cb.answer("Этого объявления уже нет в избранном", show_alert=True)
+            return
+        await cb.answer()                                  # само уведомление не трогаем: в нём новая цена
+        text, kb = deal_view(f, settings, await _pk(user, f))
+        await cb.message.answer(text, reply_markup=kb, link_preview_options=NO_PREVIEW)
+        return
     if callback_data.action == "clean":
         for f in await repo.list_favorites(user.id):
             if f.gone:
@@ -124,13 +134,16 @@ def deal_view(f: Favorite, settings: Settings, pk: int | None = None) -> tuple[s
         lines.append(f"⏰ Напомню {local_time(f.remind_at, settings)}")
     if f.note:
         lines.append(f"📝 {escape(f.note)}")
-    lines.append(f"<i>Проверял {_ago(f.checked_at)}</i>")
+    if looked_keys(f):
+        lines.append(f"📋 Осмотр: проверено {len(looked_keys(f))}")
+    lines.append(f"<i>Цену проверял {_ago(f.checked_at)}</i>")
     kb = InlineKeyboardBuilder()
     stages = [_b(("• " if f.stage == k else "") + f"{icon} {title}", "stage", f.id, k) for k, (icon, title) in STAGES.items()]
     kb.row(*stages[:3])
     kb.row(*stages[3:])
     if f.stage in ACTIVE and not f.gone:
         kb.row(_b("🎯 Ждать цену", "target", f.id), _b("⏰ Напомнить", "remind", f.id), _b("📝 Заметка", "note", f.id))
+        kb.row(_b("📋 Что проверить", "look", f.id), InlineKeyboardButton(text="🛡 Не обман ли?", callback_data=SafeCB(a="ask").pack()))
     else:
         kb.row(_b("📝 Заметка", "note", f.id))
     if pk is not None and not f.gone:
@@ -138,6 +151,45 @@ def deal_view(f: Favorite, settings: Settings, pk: int | None = None) -> tuple[s
                InlineKeyboardButton(text="🤝 Как торговаться", callback_data=ItemCB(action="deal", pk=pk).pack()))
     kb.row(InlineKeyboardButton(text="🔗 Открыть", url=f.url), _b("❌ Убрать", "del", f.id), _b("⬅️ Список", "list"))
     return "\n".join(lines), kb.as_markup()
+
+
+async def checklist_view(user: User, f: Favorite) -> tuple[str, InlineKeyboardMarkup]:
+    """📋 Что проверить на встрече: шаги с галочками, а для машины — бесплатные базы."""
+    listing, category, _ = await deal_context(user, f)
+    steps, done = steps_for(listing, category), looked_keys(f)
+    n = sum(1 for s in steps if s.key in done)
+    lines = [f"📋 <b>Что проверить на встрече</b>\n{escape(f.title[:80])}\nПроверено {n} из {len(steps)}\n"]
+    lines += [f"{'✅' if s.key in done else f'{i}.'} <b>{escape(s.text)}</b>\n<i>{escape(s.how)}</i>" for i, s in enumerate(steps, 1)]
+    kb = InlineKeyboardBuilder()
+    marks = [_b(f"✅ {i}" if s.key in done else str(i), "tick", f.id, s.key) for i, s in enumerate(steps, 1)]
+    for i in range(0, len(marks), 4):
+        kb.row(*marks[i:i + 4])
+    if listing.site == "drom" or category == "auto":
+        vin = find_vin(listing)
+        if vin:
+            kb.row(InlineKeyboardButton(text=f"📋 VIN {vin}", copy_text=CopyTextButton(text=vin)))
+        for title, url in CAR_CHECKS:
+            kb.row(InlineKeyboardButton(text=f"🔎 {title}", url=url))
+    kb.row(_b("⬅️ К сделке", "open", f.id))
+    return fit(lines), kb.as_markup()
+
+
+async def _bought_view(user: User, f: Favorite, settings: Settings) -> tuple[str, InlineKeyboardMarkup]:
+    p = await purchase(user, f, settings)
+    lines = ["🎉 <b>С покупкой!</b>"]
+    if p.saved:
+        lines.append(f"Вышло на <b>{money(p.saved)}</b> дешевле, {p.versus}.")
+    kb = InlineKeyboardBuilder()
+    if p.searches:
+        lines.append("\nБольше не искать такое?")
+        for s in p.searches[:5]:
+            kb.row(_b(f"⏸ Остановить «{s.name[:40]}»", "halt", f.id, str(s.id)))
+    return "\n".join(lines), kb.as_markup()
+
+
+async def _congratulate(cb: CallbackQuery, user: User, f: Favorite, settings: Settings) -> None:
+    text, kb = await _bought_view(user, f, settings)
+    await cb.message.answer(text, reply_markup=kb)
 
 
 async def _pk(user: User, f: Favorite) -> int | None:
@@ -171,6 +223,24 @@ async def cb_deal(cb: CallbackQuery, callback_data: DealCB, user: User, rt: Runt
         # сделка закрыта — ждать цену и напоминать больше незачем
         await repo.update_favorite(fid, stage=v, **({} if v in ACTIVE else {"remind_at": None, "target_price": None}))
         await _show(cb, user, fid, settings, stage_label(v))
+        if v == "bought" and f.stage != "bought":
+            await _congratulate(cb, user, f, settings)
+    elif a == "look":
+        await cb.answer()
+        await _edit(cb, *await checklist_view(user, f))
+    elif a == "tick":
+        keys = looked_keys(f)
+        await repo.update_favorite(fid, looked=",".join([k for k in keys if k != v] if v in keys else [*keys, v[:12]]))
+        await cb.answer()
+        f = await repo.get_favorite(user.id, fid)
+        if f:
+            await _edit(cb, *await checklist_view(user, f))
+    elif a == "halt" and v.isdigit():
+        s = await repo.get_search(int(v), user.id)
+        if s:
+            await set_running(s, False)
+        await cb.answer("⏸ Больше не ищу" if s else "Этого отслеживания уже нет")
+        await _edit(cb, *await _bought_view(user, f, settings))
     elif a == "del":
         await repo.remove_favorite(user.id, fid)
         await cb.answer("Убрал из избранного")

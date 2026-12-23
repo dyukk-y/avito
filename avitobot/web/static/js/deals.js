@@ -1,8 +1,10 @@
-import { h, fill, amount, btn, confirm, icon, iconBtn, isSale, oneOf, photo, tag, toast, wait } from "./dom.js";
-import { ago, cap, day, money, num, versus, when } from "./fmt.js";
+import { h, fill, amount, btn, checkbox, confirm, copy, icon, iconBtn, isSale, oneOf, photo, tag, toast, wait } from "./dom.js";
+import { ago, cap, count, day, money, num, versus, when } from "./fmt.js";
 import { attempt, back, backBtn, failed, go, store, views } from "./app.js";
 import * as api from "./api.js";
-import { openLink, tick } from "./tg.js";
+import { safety } from "./safety.js";
+import { keep } from "./searches.js";
+import { buzz, openLink, tick } from "./tg.js";
 
 const change = (f) => (f.first && f.price && f.first !== f.price ? Math.round(((f.price - f.first) / f.first) * 100) : 0);
 const stage = (key) => store.dict.stages.find((s) => s.key === key);
@@ -38,9 +40,9 @@ views.deals = () => {
 };
 
 views.deal = ({ deal }) => {
-  let f = deal;
+  let f = deal, won = null, opened;
   const node = h("div");
-  const save = async (data, note) => { const r = await attempt(() => api.patch(`deals/${f.id}`, data)); if (r) { f = r; if (note) toast(note); draw(); } return r; };
+  const save = async (data, note) => { const r = await attempt(() => api.patch(`deals/${f.id}`, data)); if (r) { f = r; if (r.bought) { buzz(); bought(r.bought); } else if (data.stage) won = null; if (note) toast(note); draw(); } return r; };
   const draw = () => {
     const active = stage(f.stage).active && !f.gone;
     let target = f.target;
@@ -52,13 +54,42 @@ views.deal = ({ deal }) => {
       h("p", { class: "note small" }, f.gone ? "Снято с публикации" : `Цену проверил ${ago(f.checked)}`))),
     h("div", { class: "row wrap in" }, f.pk && btn("Разбор и сообщение", () => go("item", { pk: f.pk }), "slim main"), btn("Открыть на сайте", () => openLink(f.url), "slim"))),
     h("section", { class: "sheet" }, h("h2", null, "На каком этапе"), oneOf(store.dict.stages.map((s) => ({ key: s.key, label: s.label })), f.stage, (v) => save({ stage: v }), "Этап")),
+    won, look(),
     active && h("section", { class: "sheet" }, h("h2", null, "Ждать цену"), h("p", { class: "note" }, f.target ? `Напишу, когда опустится до ${money(f.target)}.` : "Напишу в чат, как только продавец уступит."),
       h("div", { class: "row gap" }, h("div", { class: "grow" }, amount(f.target, (v) => { target = v; }, f.price ? `Меньше ${money(f.price)}` : "Цена", "Желаемая цена")), btn("Ждать", () => save({ target }, target ? "Буду ждать эту цену" : "Больше не жду")))),
     active && h("section", { class: "sheet" }, h("h2", null, "Напомнить"), f.remind ? h("div", { class: "row wrap" }, h("p", { class: "grow" }, `Напишу ${when(f.remind)}`), btn("Не напоминать", () => save({ remind: null }, "Напоминание убрал"), "slim"))
       : h("div", { class: "chips" }, store.dict.reminders.map((r) => h("button", { class: "chip", onclick: () => save({ remind: r.key }, "Напомню в чате") }, cap(r.label))))),
-    h("section", { class: "sheet" }, h("h2", null, "Заметка"), note));
+    h("section", { class: "sheet" }, h("h2", null, "Заметка"), note), active && safety());
+  };
+  /** Осмотр: шаги с галочками; на встрече раздел раскрыт сразу. */
+  const look = () => {
+    if (!f.steps || !stage(f.stage).active) return null;
+    const done = new Set(f.looked), state = h("span", { class: "note" }), tell = () => { const n = f.steps.filter((s) => done.has(s.key)).length; state.textContent = n ? `Проверено ${n} из ${f.steps.length}` : count(f.steps.length, "пункт", "пункта", "пунктов"); };
+    const mark = async (key, on) => {
+      on ? done.add(key) : done.delete(key); f.looked = [...done]; tell();
+      await attempt(() => api.patch(`deals/${f.id}`, { looked: f.looked }));
+    };
+    tell();
+    return h("details", { class: "sheet part", open: opened ?? f.stage === "meet", ontoggle: (e) => { opened = e.target.open; } }, h("summary", null, h("h2", null, "Что проверить"), state),
+      h("div", { class: "rows" }, f.steps.map((s) => checkbox(s.text, done.has(s.key), (on) => mark(s.key, on), s.how))),
+      f.checks.length > 0 && [h("h3", null, "Проверить машину по базам"), f.vin && h("div", { class: "row" }, h("p", { class: "grow" }, `VIN ${f.vin}`), btn("Скопировать", async () => toast((await copy(f.vin)) ? "VIN скопирован" : "Не дали скопировать"), "slim")),
+        h("div", { class: "rows" }, f.checks.map((c) => h("button", { class: "link", onclick: () => openLink(c.url) }, c.label)))]);
+  };
+  /** Купили: сколько вышло сэкономить и что можно больше не искать. */
+  const bought = (b) => {
+    won = null;
+    if (!b.saved && !b.searches.length) { toast("С покупкой!"); return; }
+    won = h("section", { class: "sheet" }, h("h2", null, "С покупкой!"), b.saved > 0 && h("p", null, "Вышло на ", h("b", { class: "good" }, money(b.saved)), ` дешевле, ${b.versus}.`),
+      b.searches.length > 0 && [h("p", { class: "note gap" }, "Больше не искать такое?"), h("div", { class: "rows" }, b.searches.map((s) => {
+        const line = h("div", { class: "row" }, h("p", { class: "grow" }, s.name), btn("Остановить", async () => {
+          const r = await attempt(() => api.patch(`searches/${s.id}`, { active: false }));
+          if (r) { keep(r); fill(line, h("p", { class: "grow note" }, `${s.name}: на паузе`)); }
+        }, "slim"));
+        return line;
+      }))]);
   };
   draw();
+  if (!f.steps) api.get(`deals/${f.id}`).then((r) => { f = r; draw(); }, () => {});
   return node;
 };
 
@@ -70,7 +101,7 @@ views.compare = ({ pks }) => {
     const keys = [...new Set(list.flatMap((d) => Object.keys(d.params || {})))].filter((k) => new Set(list.map((d) => d.params[k])).size > 1).slice(0, 14);
     fill(box, h("table", { class: "compare" }, h("tbody", null,
       line("", (d) => h("button", { class: "link", onclick: () => go("item", { pk: d.pk }) }, d.title)),
-      line("Цена", (d) => [tag(d.price, isSale({ diff: d.market?.similar ? d.market.diff : null })), d.price === low && h("p", { class: "good small" }, "Дешевле всех")]),
+      line("Цена", (d) => [tag(d.price, isSale({ diff: d.market?.similar ? d.market.diff : null, risk: d.flags.length })), d.price === low && h("p", { class: "good small" }, "Дешевле всех")]),
       line("Против похожих", (d) => d.market?.diff !== null && d.market && versus(d.market.diff)),
       line("Оценка", (d) => d.score && [h("b", null, `${d.score.value} из 100`), d.score.value === best && h("p", { class: "good small" }, "Лучшая")]),
       line("Плюсы", (d) => d.score?.plus.join(", ")), line("Минусы", (d) => d.score?.minus.join(", ")),

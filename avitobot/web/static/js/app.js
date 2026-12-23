@@ -26,6 +26,8 @@ export function go(name, params = {}) {
   show(entry);
 }
 export function back() {
+  const top = [...document.querySelectorAll("dialog[open]")].pop();      // сначала закрываем то, что поверх экрана
+  if (top) { top.close(); return; }
   if (stack.length < 2) return;
   stack.pop();
   show(stack[stack.length - 1], true);

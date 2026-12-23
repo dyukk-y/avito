@@ -4,6 +4,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardBu
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ..db.models import Search, User
+from ..prefs import SOUNDS, sound_of
 from .callbacks import AdmCB, JunkCB, SearchCB, SellerCB, SetCB, SiteCB
 
 BTN_SEARCHES = "🔎 Мои отслеживания"
@@ -68,7 +69,7 @@ def search_card(s: Search) -> InlineKeyboardMarkup:
     kb.row(b("🏆 Лучшее сейчас", "best"), b("📋 Последние", "last"))
     kb.row(b("🎛 Фильтры ›", "filters"), b("🧩 Параметры", "params"))
     kb.row(b("📊 Аналитика", "stats"), b(f"🗑 Отсеяно: {s.junk_total or 0}", "skipped"))
-    kb.row(b(f"⏱ {fmt_interval(s.interval)}", "interval"), b("🔕 Без звука" if s.silent else "🔔 Со звуком", "silent"))
+    kb.row(b(f"⏱ {fmt_interval(s.interval)}", "interval"), b(SOUNDS[sound_of(s.silent, s.loud_good)], "silent"))
     kb.row(b("✏️ Название", "rename"), b("📄 Копия", "dup"), InlineKeyboardButton(text="🌐 На сайте", url=s.url))
     kb.row(b("⬅️ Все отслеживания", "list"), b("🗑 Удалить", "del"))
     return kb.as_markup()

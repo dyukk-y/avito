@@ -10,6 +10,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from urllib.parse import unquote
 
 from bs4 import BeautifulSoup, Tag
 
@@ -37,6 +38,7 @@ class Listing:
     site: str = "avito"            # avito | drom
     seller_id: str = ""            # профиль продавца: «u:<хэш>» или «b:<магазин>»
     closed: bool = False           # страница открылась, но объявление снято с публикации
+    images: list[str] = field(default_factory=list)      # все фото объявления, первое — главное
     specs: str = ""                # «2.5 л, бензин, АКПП, 4WD, 85 тыс. км» — характеристики из карточки
 
     @property
@@ -298,6 +300,87 @@ def _parse_card(card: Tag) -> Listing | None:
     )
 
 
+# --------------------------------------------------------------- фото объявления
+
+MAX_PHOTOS = 20
+_STATE = re.compile(r"""window\.__(?:initialData|preloadedState)__\s*=\s*("(?:[^"\\]|\\.)*")|"""
+                    r"""__staticRouterHydrationData\s*=\s*JSON\.parse\(("(?:[^"\\]|\\.)*")\)""")
+_SIZE = re.compile(r"(\d{2,4})x(\d{2,4})")
+_NOT_OURS = re.compile(r"similar|recommend|related|other|banner|seller|shop|avatar", re.I)
+
+
+def photo_urls(raw: list[str]) -> list[str]:
+    """Только настоящие адреса картинок, без повторов."""
+    out: list[str] = []
+    for url in raw:
+        url = "https:" + url if url.startswith("//") else url
+        if re.match(r"https://[^\s\"'<>]+$", url) and url not in out:
+            out.append(url)
+    return out[:MAX_PHOTOS]
+
+
+def _biggest(sizes: dict) -> str:
+    """{"640x480": адрес, "1280x960": адрес} → самая крупная, но не больше полутора тысяч точек."""
+    best = (0, "")
+    for key, url in sizes.items():
+        m = _SIZE.fullmatch(str(key))
+        if m and isinstance(url, str) and url.startswith(("http", "//")) and best[0] < int(m[1]) <= 1600:
+            best = (int(m[1]), url)
+    return best[1]
+
+
+def _photo_of(x) -> str:
+    """Одно фото в данных страницы: размеры лежат прямо в нём или внутри urls / sizes."""
+    if not isinstance(x, dict):
+        return ""
+    return next((u for d in (x, x.get("urls"), x.get("sizes")) if isinstance(d, dict) and (u := _biggest(d))), "")
+
+
+def _gallery(node, inside: bool = False, depth: int = 0) -> list[str]:
+    """Набор фото из данных страницы. Смотрим только внутрь самого объявления: рядом лежат картинки похожих."""
+    if depth > 14:
+        return []
+    if isinstance(node, list):
+        if inside and (found := [u for x in node if (u := _photo_of(x))]):
+            return found
+        children = [("", x) for x in node]
+    elif isinstance(node, dict):
+        children = [(k, x) for k, x in node.items() if not _NOT_OURS.search(str(k))]
+    else:
+        return []
+    for key, x in children:
+        if found := _gallery(x, inside or key in ("buyerItem", "item", "galleryInfo"), depth + 1):
+            return found
+    return []
+
+
+def item_photos(soup: BeautifulSoup, html: str, main: str | None) -> list[str]:
+    """Все фото: из данных страницы, а если их нет — из галереи и разметки для поисковиков."""
+    for m in _STATE.finditer(html):
+        try:
+            text = json.loads(m.group(1) or m.group(2))
+            data = json.loads(unquote(text) if text.lstrip().startswith("%") else text)
+        except (ValueError, TypeError):
+            continue
+        found = photo_urls(_gallery(data))
+        if found:
+            return found
+    frames = soup.select('[data-marker*="gallery"] [data-url], [data-marker^="image-frame"][data-url]')
+    urls = [_attr(t, "data-url") for t in frames]
+    if len(urls) < 2:
+        for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+            try:
+                data = json.loads(script.string or "{}")
+            except (ValueError, TypeError):
+                continue
+            images = data.get("image") if isinstance(data, dict) and data.get("@type") in ("Product", "Car", "Vehicle", "Offer") else None
+            if isinstance(images, list):
+                urls += [x if isinstance(x, str) else str(x.get("contentUrl") or x.get("url") or "")
+                         for x in images if isinstance(x, (str, dict))]
+                break
+    return photo_urls(urls or ([main] if main else []))
+
+
 # --------------------------------------------------------------- страница объявления
 
 def parse_item_page(html: str | None, url: str = "") -> Listing | None:
@@ -394,6 +477,7 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
         address=clean_text(addr_tag.get_text(" ", strip=True) if addr_tag else "", 200),
         date_text=clean_text(date_tag.get_text(" ", strip=True).lstrip("· ") if date_tag else "", 60),
         image_url=image,
+        images=item_photos(soup, html, image),
         seller=clean_text(seller_tag.get_text(" ", strip=True) if seller_tag else "", 80),
         seller_type=clean_text(seller_label.get_text(" ", strip=True) if seller_label else "", 40),
         seller_rating=clean_text(rating_tag.get_text(" ", strip=True) if rating_tag else "", 20),

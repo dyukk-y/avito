@@ -19,6 +19,7 @@ from .config import Settings, settings
 from .db.session import close_db, init_db
 from .monitor.service import Monitor
 from .runtime import Runtime
+from .vault import Vault
 from .web.server import set_menu_button, start_web
 
 log = logging.getLogger("avitobot")
@@ -29,6 +30,7 @@ COMMANDS = [
     BotCommand(command="new", description="Новое отслеживание"),
     BotCommand(command="price", description="Сколько стоит товар"),
     BotCommand(command="favorites", description="Избранное и сделки"),
+    BotCommand(command="check", description="Проверить сообщение продавца на обман"),
     BotCommand(command="digest", description="Сводка за сутки и лучшее"),
     BotCommand(command="app", description="Приложение: лента и графики"),
     BotCommand(command="settings", description="Настройки"),
@@ -38,7 +40,7 @@ COMMANDS = [
 ]
 
 
-def build_dispatcher(cfg: Settings, monitor: Monitor, rt: Runtime | None = None) -> Dispatcher:
+def build_dispatcher(cfg: Settings, monitor: Monitor, rt: Runtime | None = None, vault: Vault | None = None) -> Dispatcher:
     rt = rt or Runtime(cfg)
     dp = Dispatcher(storage=MemoryStorage())
     access = AccessMiddleware(rt)
@@ -48,6 +50,7 @@ def build_dispatcher(cfg: Settings, monitor: Monitor, rt: Runtime | None = None)
     dp["settings"] = cfg
     dp["monitor"] = monitor
     dp["rt"] = rt
+    dp["vault"] = vault or Vault(monitor.bot, rt, monitor)
 
     @dp.errors()
     async def on_error(event: ErrorEvent) -> bool:
@@ -111,10 +114,13 @@ async def run(cfg: Settings = settings) -> None:
     rt.on_proxies_changed = fetcher.set_proxies
     rt.on_mode_changed = fetcher.set_mode
     monitor = Monitor(bot, fetcher, cfg)
-    dp = build_dispatcher(cfg, monitor, rt)
+    vault = Vault(bot, rt, monitor)
+    rt.on_owner = vault.owner_claimed
+    dp = build_dispatcher(cfg, monitor, rt, vault)
 
     try:
         me = await _connect(bot)
+        await vault.wake()
     except BaseException:
         await fetcher.close()
         await bot.session.close()
@@ -136,6 +142,7 @@ async def run(cfg: Settings = settings) -> None:
             pass
 
     monitor.start()
+    vault.start()
     web_runner = await start_web(monitor, rt)
     await set_menu_button(bot, cfg.app_url if web_runner else "")
     try:
@@ -145,6 +152,7 @@ async def run(cfg: Settings = settings) -> None:
         if web_runner:
             await web_runner.cleanup()
         await monitor.stop()
+        await vault.stop()
         await fetcher.close()
         await bot.session.close()
         await close_db()

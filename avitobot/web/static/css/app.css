@@ -83,6 +83,21 @@ h3 { font-size: 15px; font-weight: 600; margin: 16px 0 6px; }
 .shelf .body { padding: 12px var(--pad) 18px; }
 @media (min-width: 680px) { .shelf { border-radius: 14px; overflow: hidden; } }
 
+/* фото листаются пальцем; касание открывает во весь экран */
+.gallery { position: relative; }
+.tape { display: flex; overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x mandatory; scrollbar-width: none; }
+.tape::-webkit-scrollbar { display: none; }
+.tape:focus-visible { outline-offset: -3px; }
+.frame { flex: 0 0 100%; min-width: 0; scroll-snap-align: start; scroll-snap-stop: always; }
+.nth { position: absolute; top: 12px; right: 12px; padding: 3px 10px; border-radius: 6px; background: rgb(9 14 25 / .66); color: #fff; font-size: 13px; font-variant-numeric: tabular-nums; pointer-events: none; }
+dialog.viewer { width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border-radius: 0; background: #090e19; color: #fff; overflow: hidden; }
+.viewer > .tape { height: 100%; padding: 0; }
+.viewer .frame { height: 100%; }
+.viewer .photo { width: 100%; height: 100%; border-radius: 0; background: none; }
+.viewer .photo img { object-fit: contain; }
+.viewer .nth { top: calc(18px + env(safe-area-inset-top, 0px)); right: auto; left: 16px; }
+.viewer > .icon { position: absolute; top: calc(8px + env(safe-area-inset-top, 0px)); right: 8px; background: rgb(9 14 25 / .66); border-radius: 50%; color: #fff; }
+
 .photo { background: var(--soft); border-radius: 6px; overflow: hidden; display: grid; place-items: center; color: var(--mute); }
 .photo img { width: 100%; height: 100%; object-fit: cover; }
 .photo svg { width: 28px; height: 28px; opacity: .6; }
@@ -153,7 +168,7 @@ select.input { appearance: none; padding-right: 36px; background-image: linear-g
 .switch { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 7px 0; }
 .switch > span:first-child { flex: 1; min-width: 0; }
 .switch b { font-weight: 500; display: block; }
-.switch small { color: var(--mute); font-size: 13px; line-height: 1.35; display: block; }
+.switch small, .check small { color: var(--mute); font-size: 13px; line-height: 1.35; display: block; }
 .knob { width: 50px; height: 30px; border-radius: 15px; background: var(--rail); position: relative; flex: none; transition: background .16s; }
 .knob::after { content: ""; position: absolute; width: 24px; height: 24px; border-radius: 50%; background: #fff; top: 3px; left: 3px; transition: transform .16s; }
 [aria-checked="true"] > .knob { background: var(--good); }
@@ -185,6 +200,10 @@ details.more > summary:has(.note)::after { margin-left: 4px; }
 .alert { background: var(--warn-bg); border-radius: 10px; padding: 12px 14px; }
 .alert b { font-weight: 600; }
 .alert li + li { margin-top: 6px; }
+.verdict { background: var(--soft); border-radius: 10px; padding: 12px 14px; margin-top: 14px; display: grid; gap: 8px; }
+.verdict.danger { background: var(--warn-bg); }
+.verdict.danger > b { color: var(--red); }
+.verdict b, .verdict .what { font-weight: 600; overflow-wrap: anywhere; }
 .letter { background: var(--soft); border-radius: 10px; padding: 13px 14px; white-space: pre-line; overflow-wrap: anywhere; font-size: 15px; user-select: text; -webkit-user-select: text; }
 
 /* графики */
@@ -284,7 +303,7 @@ button.wide.photo { display: grid; border-radius: 0; }
 
 /* свёрнутые разделы формы: видно, что выбрано, не раскрывая */
 details.part { padding-top: 0; padding-bottom: 0; margin-bottom: 1px; }
-details.part:last-child { margin-bottom: 8px; }
+details.part:last-child, details.part:has(+ :not(details)) { margin-bottom: 8px; }
 details.part[open] { padding-bottom: 18px; margin-bottom: 8px; }
 details.part > summary { display: flex; align-items: center; gap: 12px; min-height: 58px; cursor: pointer; list-style: none; }
 details.part > summary::-webkit-details-marker { display: none; }

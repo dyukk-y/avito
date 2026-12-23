@@ -105,6 +105,10 @@ class Shelf:
         self._version[search_id] = self._version.get(search_id, 0) + 1
         self._ready.pop(search_id, None)
 
+    def clear(self) -> None:
+        """База заменена целиком (восстановление из копии)."""
+        self.__init__(self.settings)
+
 
 def _sig(i: Item) -> tuple:
     return i.price, i.is_full, i.skip_reason, i.notified, i.title

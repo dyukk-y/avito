@@ -196,6 +196,7 @@ def _item_from_listing(search_id: int, l: Listing, notified: bool, reason: str =
                 date_text=l.date_text[:64], image_url=l.image_url, seller=l.seller[:128],
                 seller_type=l.seller_type[:40], seller_rating=l.seller_rating[:20], specs=l.specs[:300],
                 params=json.dumps(l.params, ensure_ascii=False) if l.params else "", is_full=l.is_full,
+                images=json.dumps(l.images) if len(l.images) > 1 else "",
                 has_delivery=l.has_delivery, notified=notified, first_seen=utcnow(), last_seen=utcnow())
 
 
@@ -214,6 +215,14 @@ def _date_now(item: Item) -> str:
     return f"{minutes // 60} ч. назад" if minutes < 48 * 60 else f"{minutes // 1440} дн. назад"
 
 
+def photos_of(item: Item) -> list[str]:
+    try:
+        found = json.loads(item.images) if item.images else []
+    except ValueError:
+        found = []
+    return [x for x in found if isinstance(x, str)] or ([item.image_url] if item.image_url else [])
+
+
 def item_to_listing(item: Item) -> Listing:
     try:
         params = json.loads(item.params) if item.params else {}
@@ -223,7 +232,7 @@ def item_to_listing(item: Item) -> Listing:
                    description=item.description or "", address=item.address or "", date_text=_date_now(item),
                    image_url=item.image_url, seller=item.seller or "", seller_type=item.seller_type or "",
                    seller_rating=item.seller_rating or "", has_delivery=item.has_delivery, params=params,
-                   is_full=item.is_full, specs=item.specs or "", seller_id=item.seller_id or "",
+                   is_full=item.is_full, images=photos_of(item), specs=item.specs or "", seller_id=item.seller_id or "",
                    site="drom" if item.item_id.startswith("d") else "avito")
 
 
@@ -232,6 +241,8 @@ async def save_full_item(item_pk: int, l: Listing) -> None:
     values = dict(description=l.description, is_full=True, has_delivery=l.has_delivery,
                   params=json.dumps(l.params, ensure_ascii=False) if l.params else "",
                   seller=l.seller[:128], seller_type=l.seller_type[:40], seller_rating=l.seller_rating[:20])
+    if l.images:
+        values["images"] = json.dumps(l.images)
     if l.seller_id:
         values["seller_id"] = l.seller_id[:80]
     if l.title and l.title != "Без названия":
@@ -307,6 +318,13 @@ async def get_item(item_pk: int) -> tuple[Item, Search] | None:
         row = (await s.execute(select(Item, Search).join(Search, Search.id == Item.search_id)
                                .where(Item.id == item_pk))).first()
         return (row[0], row[1]) if row else None
+
+
+async def searches_with(user_id: int, item_id: str) -> list[Search]:
+    """Работающие отслеживания, в выдаче которых есть это объявление."""
+    async with session() as s:
+        return list(await s.scalars(select(Search).join(Item, Item.search_id == Search.id).where(
+            Search.user_id == user_id, Search.kind == "search", Search.is_active.is_(True), Item.item_id == item_id)))
 
 
 async def find_in_searches(user_id: int, item_id: str) -> Search | None:

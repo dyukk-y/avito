@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from sqlalchemy import event, inspect, text
@@ -72,6 +73,40 @@ async def backup(path: Path) -> None:
     async with engine.connect() as conn:
         await (await conn.execution_options(isolation_level="AUTOCOMMIT")).execute(
             text("VACUUM INTO :path"), {"path": str(path)})
+
+
+def db_file() -> Path | None:
+    """Файл базы; None — база не SQLite или живёт только в памяти."""
+    if engine is None or engine.dialect.name != "sqlite" or engine.url.database in (None, "", ":memory:"):
+        return None
+    return Path(engine.url.database)
+
+
+async def swap(new: Path) -> None:
+    """Подменяет базу другим файлом на ходу. Не открылся — возвращаем прежний."""
+    path = db_file()
+    if engine is None or path is None:
+        raise RuntimeError("восстановление поддерживается только для SQLite")
+    url = engine.url.render_as_string(hide_password=False)
+    async with engine.connect() as conn:                     # всё из журнала — в сам файл, иначе прежняя копия будет неполной
+        await conn.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+    await close_db()
+    before = path.with_name(path.name + ".before")
+
+    def put(src: Path) -> None:
+        for tail in ("-wal", "-shm"):
+            Path(f"{path}{tail}").unlink(missing_ok=True)
+        os.replace(src, path)
+
+    os.replace(path, before)
+    try:
+        put(new)
+        await init_db(url)
+    except BaseException:
+        await close_db()
+        put(before)
+        await init_db(url)
+        raise
 
 
 async def close_db() -> None:

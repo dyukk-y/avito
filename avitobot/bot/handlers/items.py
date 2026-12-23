@@ -7,12 +7,20 @@ from html import escape
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    LinkPreviewOptions,
+    Message,
+)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ... import sites
 from ...actions import add_stop_word, ensure_full, judge_for, only_cheaper, open_link, question_set
 from ...analysis import junk as J
+from ...analysis.scam import fake_link, inspect
 from ...config import Settings
 from ...db import repo
 from ...db.models import Item, Search, User
@@ -36,6 +44,7 @@ from ..cards import (
     words_keyboard,
 )
 from ..keyboards import BTN_LINK, MENU_BUTTONS, main_menu
+from .safety import again_keyboard, report_text
 from .searches import add_search
 
 log = logging.getLogger(__name__)
@@ -83,8 +92,30 @@ async def cb_full(cb: CallbackQuery, callback_data: ItemCB, user: User, monitor:
     text = full_text(listing, v.analysis, v.market, v.score, first_price=item.first_price)
     if warn:
         text += f"\n\n<i>ℹ️ {escape(warn)}</i>"
-    await cb.message.answer(text, reply_markup=card_keyboard(item.id, item.url, full=True, app_url=settings.app_url),
-                            link_preview_options=NO_PREVIEW)
+    await cb.message.answer(text, reply_markup=card_keyboard(item.id, item.url, full=True, app_url=settings.app_url,
+                                                             photos=len(listing.images)), link_preview_options=NO_PREVIEW)
+
+
+@router.callback_query(ItemCB.filter(F.action == "photos"))
+async def cb_photos(cb: CallbackQuery, callback_data: ItemCB, user: User) -> None:
+    """📷 Все фото альбомом, не открывая сайт."""
+    row = await _load(callback_data.pk, user)
+    photos = repo.photos_of(row[0]) if row else []
+    if not row or not photos:
+        await cb.answer("Фото этого объявления нет", show_alert=True)
+        return
+    await cb.answer("📷 Загружаю…")
+    note = f"Первые 10 из {len(photos)}, остальные — в объявлении" if len(photos) > 10 else None      # больше альбом не вмещает
+    group = [InputMediaPhoto(media=u, caption=None if i else note) for i, u in enumerate(photos[:10])]
+    try:
+        if len(group) > 1:
+            await cb.message.answer_media_group(group)
+        else:
+            await cb.message.answer_photo(group[0].media)
+    except TelegramBadRequest as exc:                      # сайт не отдал картинку Телеграму
+        log.info("Альбом не отправился: %s", exc)
+        kb = InlineKeyboardBuilder().row(InlineKeyboardButton(text="🔗 Открыть объявление", url=row[0].url))
+        await cb.message.answer("Сайт не отдал фото напрямую. Посмотрите их в объявлении.", reply_markup=kb.as_markup())
 
 
 @router.callback_query(ItemCB.filter(F.action == "fav"))
@@ -99,7 +130,7 @@ async def cb_fav(cb: CallbackQuery, callback_data: ItemCB, user: User, settings:
     try:
         await cb.message.edit_reply_markup(reply_markup=card_keyboard(item.id, item.url, in_favorites=True,
                                                                       full=(cb.message.text or "").startswith("🔍"),
-                                                                      app_url=settings.app_url))
+                                                                      app_url=settings.app_url, photos=len(repo.photos_of(item))))
     except TelegramBadRequest:
         pass
 
@@ -145,7 +176,7 @@ async def cb_feedback(cb: CallbackQuery, callback_data: FB, user: User, monitor:
         await _markup(cb, feedback_keyboard(item.id, listing))
         await cb.answer("Что не так? Подстрою фильтры")
     elif a == "back":
-        await _markup(cb, card_keyboard(item.id, item.url, full=is_full, app_url=settings.app_url))
+        await _markup(cb, card_keyboard(item.id, item.url, full=is_full, app_url=settings.app_url, photos=len(listing.images)))
         await cb.answer()
     elif a == "words":
         words = title_words(listing)
@@ -285,7 +316,8 @@ async def analyze_link(message: Message, user: User, url: str, monitor: Monitor,
         await wait.delete()
     except TelegramBadRequest:
         pass
-    await message.answer(text, reply_markup=card_keyboard(item.id, item.url, full=True, app_url=settings.app_url),
+    await message.answer(text, reply_markup=card_keyboard(item.id, item.url, full=True, app_url=settings.app_url,
+                                                          photos=len(listing.images)),
                          link_preview_options=NO_PREVIEW)
     await message.answer(questions_text(listing, analysis, prepared, mask),
                          reply_markup=questions_keyboard(item.id, prepared, mask, item.url),
@@ -303,6 +335,9 @@ async def any_text(message: Message, user: User, rt: Runtime, monitor: Monitor, 
                    state: FSMContext) -> None:
     """Любой текст: если в нём ссылка Авито/Дрома — понимаем, что с ней делать."""
     text = message.text or message.caption or ""
+    if fake_link(text):                                    # «avito-dostavka.ru»: предупреждаем, даже если не просили
+        await message.answer(report_text(inspect(text)), reply_markup=again_keyboard(), link_preview_options=NO_PREVIEW)
+        return
     url = sites.find_url(text)
     if not url:
         from .wizard import WZ, start_quick

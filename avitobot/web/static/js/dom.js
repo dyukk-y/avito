@@ -80,6 +80,9 @@ function radios(cls, item, options, value, pick, label) {
   return box;
 }
 export const seg = (options, value, pick, label) => radios("seg", "", options, value, pick, label);
+/** Звук уведомлений: у всех, только у выгодных или без звука. */
+export const sound = (o, change) => seg([{ key: "all", label: "У всех" }, { key: "good", label: "У выгодных" }, { key: "none", label: "Без звука" }],
+  !o.silent ? "all" : o.loud_good ? "good" : "none", (v) => change({ silent: v !== "all", loud_good: v === "good" }), "Звук уведомлений");
 export const oneOf = (options, value, pick, label) => radios("chips", "chip", options, value, pick, label);
 export function manyOf(options, values, pick, label) {
   const set = new Set(values || []);
@@ -98,10 +101,10 @@ export function toggle(title, hint, value, change) {
   b.set = (v) => b.setAttribute("aria-checked", String(!!v));
   return b;
 }
-export function checkbox(text, value, change) {
+export function checkbox(text, value, change, hint) {
   const b = h("button", { class: "check", role: "checkbox", "aria-checked": String(!!value), onclick: () => {
     const v = b.getAttribute("aria-checked") !== "true"; b.setAttribute("aria-checked", String(v)); tick(); change(v);
-  } }, h("span", { class: "box" }, icon("check")), h("span", null, text));
+  } }, h("span", { class: "box" }, icon("check")), h("span", null, text, hint && h("small", null, hint)));
   return b;
 }
 export const field = (label, input, hint) => h("label", { class: "field" }, h("span", null, label), input, hint && h("p", { class: "note small gap" }, hint));

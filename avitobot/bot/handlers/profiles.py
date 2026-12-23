@@ -78,7 +78,7 @@ async def profile_view(user: User, site: str, settings: Settings) -> tuple[str, 
              "🔬 Полная проверка: <b>" + ("открываю объявление и читаю весь текст перед отправкой" if p["deep"] else
                                             "выключена — сужу по карточке из выдачи") + "</b>",
              "📉 Снижение цены: " + (f"сообщать от <b>{p['drop']}%</b>" if p["drop"] else "<b>не сообщать</b>"),
-             f"🔔 Звук уведомлений: <b>{'выключен' if p['silent'] else 'включён'}</b>",
+             f"Уведомления: <b>{P.SOUNDS[P.sound_of(p['silent'], p['loud_good'])]}</b>",
              f"🚫 Общие стоп-слова: {escape(p['stop'][:200]) if p['stop'] else 'нет'}",
              f"\n🔎 Отслеживаний на {'Дроме' if site == 'drom' else 'Авито'}: {len(searches)}, работают {active}",
              "\n<i>Эти настройки действуют на все отслеживания площадки. У отдельного отслеживания можно задать "
@@ -89,7 +89,7 @@ async def profile_view(user: User, site: str, settings: Settings) -> tuple[str, 
     kb.row(_s(f"⏱ Интервал: {fmt_interval(int(p['interval']))}", site, "int"),
            _s(f"🕒 Свежесть: {_age_label(int(p['max_age']))}", site, "age"))
     kb.row(_s("📉 Снижение: " + (f"от {p['drop']}%" if p["drop"] else "выкл"), site, "drop"),
-           _s("🔕 Без звука" if p["silent"] else "🔔 Со звуком", site, "silent"))
+           _s(P.SOUNDS[P.sound_of(p["silent"], p["loud_good"])], site, "silent"))
     kb.row(_s("🔬 Полная проверка: " + ("вкл" if p["deep"] else "выкл"), site, "deep"),
            _s("🚫 Стоп-слова ›", site, "stop"))
     if searches:
@@ -165,7 +165,10 @@ async def cb_site(cb: CallbackQuery, callback_data: SiteCB, user: User, settings
     elif a == "drop":
         user = await _save(user, site, "drop", _cycle(P.DROPS, int(p["drop"])))
     elif a == "silent":
-        user = await _save(user, site, "silent", not p["silent"])
+        key = P.next_sound(p["silent"], p["loud_good"])
+        for name, value in P.sound_fields(key).items():
+            user = await _save(user, site, name, value)
+        note = "Звук только у выгодных: дешевле похожих на 10% или с оценкой от 80" if key == "good" else ""
     elif a == "deep":
         user = await _save(user, site, "deep", not p["deep"])
         note = ("🔬 Перед отправкой открою объявление и проверю полный текст" if not p["deep"]

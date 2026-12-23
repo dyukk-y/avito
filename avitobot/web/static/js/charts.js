@@ -56,7 +56,7 @@ export function gauge(m, price) {
       price && s("circle", { cx: x(price), cy: 38, r: 8, class: "me" }),
     ]);
     const red = s("text", { y: 14, class: "strong" }, `Красная цена ${money(m.median)}`);
-    const low = s("text", { y: 66, x: x(m.low) }, short(m.low)), high = s("text", { y: 66, x: x(m.high) }, short(m.high));
+    const low = s("text", { y: 66, x: x(m.low) }, short(m.low, m.high)), high = s("text", { y: 66, x: x(m.high) }, short(m.high));
     add(svg, [red, low, high]);
     const place = (t, at, a = "middle") => {
       const half = t.getComputedTextLength() / 2;
@@ -65,7 +65,7 @@ export function gauge(m, price) {
     };
     place(red, x(m.median));
     const a = place(low, x(m.low)), b = place(high, x(m.high));
-    if (x(m.high) - x(m.low) < a + b + 8) { low.textContent = `${short(m.low)} – ${short(m.high)}`; high.remove(); place(low, (x(m.low) + x(m.high)) / 2); }
+    if (x(m.high) - x(m.low) < a + b + 8) { low.textContent = `${short(m.low, m.high)} – ${short(m.high)}`; high.remove(); place(low, (x(m.low) + x(m.high)) / 2); }
   });
 }
 
@@ -87,7 +87,7 @@ export function histogram(prices, stats) {
     });
     add(svg, bars);
     const every = Math.ceil((n * 76) / w);
-    bins.forEach((b, i) => { if (i % every === 0) add(svg, s("text", { x: clamp(slot * i, 0, w), y: base + 17, "text-anchor": i ? "middle" : "start" }, short(b.a))); });
+    bins.forEach((b, i) => { if (i % every === 0) add(svg, s("text", { x: clamp(slot * i, 0, w), y: base + 17, "text-anchor": i ? "middle" : "start" }, short(b.a, bins.at(-1).b))); });
     if (stats) {
       const x = clamp(((stats.median - from) / (n * step)) * w, 1, w - 1), t = s("text", { y: 12, class: "strong" }, `Красная цена ${short(stats.median)}\u00a0₽`);
       add(svg, [s("line", { x1: x, x2: x, y1: 18, y2: base, class: "red" }), t]);
@@ -98,7 +98,7 @@ export function histogram(prices, stats) {
     box.append(tip);
     track(svg, bins.map((_, i) => mid(i)), (i) => {
       bars.forEach((b, j) => b && b.setAttribute("opacity", j === i ? 1 : 0.45));
-      tipAt(box, tip, mid(i), [`${short(bins[i].a)} – ${short(bins[i].b)}\u00a0₽`, ads(bins[i].n)]);
+      tipAt(box, tip, mid(i), [`${short(bins[i].a, bins[i].b)} – ${short(bins[i].b)}\u00a0₽`, ads(bins[i].n)]);
     }, () => { bars.forEach((b) => b && b.removeAttribute("opacity")); tip.hidden = true; });
   });
 }
@@ -106,7 +106,7 @@ export function histogram(prices, stats) {
 function yAxis(svg, w, lo, hi, top, bottom) {
   const step = niceStep((hi - lo) / 3 || Math.max(1, hi / 4)), a = Math.floor(lo / step) * step, b = Math.max(a + step, Math.ceil(hi / step) * step);
   const y = (v) => bottom - ((v - a) / (b - a)) * (bottom - top);
-  for (let v = a; v <= b + step / 2; v += step) add(svg, [s("line", { x1: 0, x2: w, y1: y(v), y2: y(v), class: "grid" }), s("text", { x: 0, y: y(v) - 4 }, short(v))]);
+  for (let v = a; v <= b + step / 2; v += step) add(svg, [s("line", { x1: 0, x2: w, y1: y(v), y2: y(v), class: "grid" }), s("text", { x: 0, y: y(v) - 4 }, short(v, b))]);
   return y;
 }
 
@@ -128,7 +128,7 @@ export function trend(days) {
     const at = (i) => { dot.setAttribute("cx", xs[i]); dot.setAttribute("cy", y(days[i][1])); };
     track(svg, xs, (i) => {
       at(i); cross.setAttribute("x1", xs[i]); cross.setAttribute("x2", xs[i]); cross.setAttribute("visibility", "visible");
-      tipAt(box, tip, xs[i], [isoDay(days[i][0]), `${money(days[i][1])}`, `обычно ${short(days[i][2])} – ${short(days[i][3])}`]);
+      tipAt(box, tip, xs[i], [isoDay(days[i][0]), `${money(days[i][1])}`, `обычно ${short(days[i][2], days[i][3])} – ${short(days[i][3])}`]);
     }, () => { at(days.length - 1); cross.setAttribute("visibility", "hidden"); tip.hidden = true; });
   });
 }

@@ -255,7 +255,7 @@ def summary(d: dict, with_url: bool = False, with_site: bool = True) -> str:
         lines.append(f"⚙️ Авто: {escape(car_label(d['car']))}")
     if d.get("_seen_confirm") or with_url:
         lines.append(f"⏱ Проверка: каждые <b>{interval_label(d.get('interval', 300))}</b>"
-                     + (" · 🔕 без звука" if d.get("silent") else ""))
+                     + ((" · 🔔 звук только у выгодных" if d.get("loud_good") else " · 🔕 без звука") if d.get("silent") else ""))
     if with_url:
         lines.append(f"🏷 Название: <b>{escape(default_name(d))}</b>")
         lines.append(f"\n🔗 <code>{escape(build_url(d))}</code>")
