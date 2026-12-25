@@ -6,12 +6,16 @@ data-marker → микроразметка schema.org → классы по пр
 from __future__ import annotations
 
 import json
+import logging
 import re
 import unicodedata
+import warnings
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, Tag
 
 from . import state
 from .urls import extract_item_id, normalize_item_url
@@ -69,10 +73,19 @@ class RestingError(BlockedError):
 
 # --------------------------------------------------------------- утилиты
 
+log = logging.getLogger(__name__)
+_KEEP = re.compile("([№²³½¼¾…™]+)")
+
+
+def _plain_letters(text: str) -> str:
+    """𝐢𝐏𝐡𝐨𝐧𝐞 → iPhone, ａｂｃ → abc. Но «№» остаётся собой, а не становится «No», и «м²» — не «м2»."""
+    return state.whole("".join(x if i % 2 else unicodedata.normalize("NFKC", x) for i, x in enumerate(_KEEP.split(text))))
+
+
 def clean_text(text: str | None, max_length: int | None = None) -> str:
     if not text:
         return ""
-    text = unicodedata.normalize("NFKC", text).replace(" ", " ")
+    text = _plain_letters(text)
     text = " ".join(text.split())
     if max_length and len(text) > max_length:
         cut = text[:max_length].rsplit(" ", 1)[0]
@@ -83,7 +96,7 @@ def clean_text(text: str | None, max_length: int | None = None) -> str:
 def clean_multiline(text: str | None, max_length: int | None = None) -> str:
     if not text:
         return ""
-    lines = [clean_text(line) for line in unicodedata.normalize("NFKC", text).splitlines()]
+    lines = [clean_text(line) for line in _plain_letters(text).splitlines()]
     out = "\n".join(line for line in lines if line)
     if max_length and len(out) > max_length:
         out = out[:max_length].rsplit(" ", 1)[0] + "…"
@@ -94,7 +107,7 @@ def parse_price(raw: str | None) -> int | None:
     if not raw:
         return None
     digits = re.sub(r"[^\d]", "", str(raw).split(".")[0])
-    if not digits:
+    if not digits or len(digits) > 40:             # длиннее — уже не цена, а int() на тысячах цифр и вовсе падает
         return None
     value = int(digits)
     return value if 0 < value < 10**11 else None
@@ -254,6 +267,41 @@ def _best_image(card: Tag) -> str | None:
     return src if src.startswith("http") else None
 
 
+warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)       # вместо страницы пришла пара слов — не беда
+_HEAVY = re.compile(r"<(script|style|svg)\b([^<>]*)>", re.I)
+_CLOSE = {tag: re.compile(rf"</{tag}\s*>", re.I) for tag in ("script", "style", "svg")}
+
+
+def slim(html: str) -> str:
+    """Страница без скриптов, стилей и рисунков: это две трети настоящей страницы, а читать там нечего.
+
+    Данные для наших глаз (state.py) берутся из исходной страницы, разметка для поисковиков (ld+json) остаётся."""
+    out, at, endless = [], 0, set()
+    for m in _HEAVY.finditer(html):
+        tag = m[1].lower()
+        if m.start() < at or tag in endless or "ld+json" in m[2].lower() or m[2].endswith("/"):
+            continue
+        end = _CLOSE[tag].search(html, m.end())
+        if end is None:
+            endless.add(tag)                     # незакрытый: не ищем конец заново для каждого следующего
+            continue
+        out.append(html[at:m.start()])
+        at = end.end()
+    return "".join(out) + html[at:]
+
+
+@contextmanager
+def soup_of(html: str) -> Iterator[BeautifulSoup]:
+    """Разобранная страница. После чтения разбираем её на части сами: дерево из ссылок друг на друга весит больше 10 МБ,
+    и иначе несколько таких лежали бы в памяти, пока до них не дойдёт сборщик мусора."""
+    soup = BeautifulSoup(slim(html), "lxml")
+    try:
+        yield soup
+    finally:
+        for part in list(soup.contents):            # у самого soup цепочка элементов не начинается, поэтому по частям
+            part.decompose()
+
+
 def _in_extra_block(card: Tag) -> bool:
     """Карточки из блоков «из других городов»/«похожие» — не основная выдача."""
     for parent in card.parents:
@@ -273,18 +321,31 @@ def _in_extra_block(card: Tag) -> bool:
 def parse_search(html: str | None) -> list[Listing]:
     if not html:
         return []
-    soup = BeautifulSoup(html, "lxml")
+    with soup_of(html) as soup:
+        return _read_search(soup, html)
+
+
+def _read_search(soup: BeautifulSoup, html: str) -> list[Listing]:
     cards = soup.select('[data-marker="item"]') or soup.select("div[data-item-id]") or _snippets(soup)
     result: list[Listing] = []
     seen: set[str] = set()
-    for card in cards:
-        if _in_extra_block(card):
-            continue
-        listing = _parse_card(card)
-        if listing and listing.item_id not in seen:
+    for listing in read_each((c for c in cards if not _in_extra_block(c)), _parse_card):
+        if listing.item_id not in seen:
             seen.add(listing.item_id)
             result.append(listing)
     return _with_state(result, html)
+
+
+def read_each(cards: Iterable, read: Callable[..., Listing | None]) -> Iterator[Listing]:
+    """Одна испорченная карточка (битая ссылка, неожиданные данные) не должна лишать человека всей выдачи."""
+    for card in cards:
+        try:
+            listing = read(card)
+        except (ValueError, TypeError, AttributeError, KeyError) as exc:
+            log.warning("Карточка не прочиталась: %r", exc)
+            continue
+        if listing:
+            yield listing
 
 
 def _snippets(soup: BeautifulSoup) -> list[Tag]:
@@ -304,7 +365,7 @@ def _with_state(cards: list[Listing], html: str) -> list[Listing]:
         return sum(1 for c in cards if not getattr(c, name)) * 2 > len(cards)
 
     lost = [name for name in ("price", "address", "date_text", "image_url", "description") if missing(name)]
-    data = {l.item_id: l for l in map(_from_offer, state.offers(html))}
+    data = {l.item_id: l for l in read_each(state.offers(html), _from_offer)}
     if not cards:
         return list(data.values())
     return [replace(c, reserved=data[c.item_id].reserved, seller_id=c.seller_id or data[c.item_id].seller_id,
@@ -317,7 +378,7 @@ def _from_offer(x: dict) -> Listing:
     seller_id, company = state.offer_seller(x)
     return Listing(item_id=str(x["id"]), title=clean_text(x["title"], 200) or "Без названия",
                    url=normalize_item_url(path if path.startswith("http") else BASE + path), price=state.offer_price(x),
-                   description=clean_text(str(x.get("description") or ""), 600), address=clean_text(state.offer_place(x), 150),
+                   description=clean_text(state.plain(x.get("description")), 600), address=clean_text(state.offer_place(x), 150),
                    date_text=state.offer_date(x), image_url=next(iter(photo_urls([state.offer_photo(x)])), None),
                    seller_type="Компания" if company else "", seller_id=seller_id, reserved=state.reserved(x))
 
@@ -416,8 +477,11 @@ def item_photos(soup: BeautifulSoup, datas: list, main: str | None) -> list[str]
 def parse_item_page(html: str | None, url: str = "") -> Listing | None:
     if not html:
         return None
-    soup = BeautifulSoup(html, "lxml")
+    with soup_of(html) as soup:
+        return _read_item(soup, html, url)
 
+
+def _read_item(soup: BeautifulSoup, html: str, url: str) -> Listing | None:
     def meta(prop: str) -> str:
         tag = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
         return _attr(tag, "content")

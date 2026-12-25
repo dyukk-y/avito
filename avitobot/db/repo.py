@@ -715,14 +715,20 @@ async def new_per_day(search_id: int, days: int = 7) -> list[int]:
 
 # --------------------------------------------------------------- фильтр шлака
 
-async def fp_seen(search_id: int, fps: list[str]) -> set[str]:
-    """Какие отпечатки уже встречались в этом поиске (у других объявлений)."""
+async def fp_seen(search_id: int, fps: list[str]) -> dict[str, list[tuple[str, str]]]:
+    """Какие отпечатки уже встречались в этом поиске: отпечаток → (продавец, описание) каждого такого объявления.
+
+    Проданные и забронированные до того, как бот их прислал, не в счёт: человек их так и не видел."""
     fps = [f for f in set(fps) if f]
+    out: dict[str, list[tuple[str, str]]] = {}
     if not fps:
-        return set()
+        return out
     async with session() as s:
-        rows = await s.scalars(select(Item.fp).where(Item.search_id == search_id, Item.fp.in_(fps)))
-        return set(rows)
+        rows = await s.execute(select(Item.fp, Item.seller_id, Item.description).where(
+            Item.search_id == search_id, Item.fp.in_(fps), Item.notified.is_(True) | Item.skip_reason.not_in([GONE, RESERVED])))
+        for fp, seller, text in rows:
+            out.setdefault(fp, []).append((seller or "", text or ""))
+    return out
 
 
 async def notified_elsewhere(user_id: int, item_ids: list[str], search_id: int) -> set[str]:

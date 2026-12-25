@@ -1,7 +1,9 @@
 """Площадки (Авито, Дром): единая точка для ссылок и парсеров."""
 from __future__ import annotations
 
+import asyncio
 import re
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from .avito import parser as avito_parser
@@ -85,8 +87,24 @@ def parse_item(site: str, html: str, url: str) -> Listing | None:
 _EMPTY_RE = re.compile(r"ничего\s+не\s+найдено|не\s+найдено\s+ни\s+одного|объявлений\s+не\s+найдено|нет\s+объявлений|"
                        r"по\s+(?:вашему|данному)\s+запросу\s+(?:ничего|объявлений)|data-marker=\"empty|"
                        r"(?<!\d)(?<!\d\s)0\s+объявлений", re.I)
-_SCRIPTS = re.compile(r"<script\b.*?</script>", re.S | re.I)      # там лежат все надписи сайта, в том числе ненужные сейчас
 
 
 def says_empty(html: str) -> bool:
-    return bool(_EMPTY_RE.search(_SCRIPTS.sub(" ", html)))
+    return bool(_EMPTY_RE.search(avito_parser.slim(html)))        # в скриптах лежат все надписи сайта, в том числе ненужные сейчас
+
+
+# Настоящая страница — мегабайты, и разбирать её полсекунды и дольше. Делаем это в стороне, чтобы бот тем временем отвечал
+# на кнопки, и по одной: две разобранные страницы сразу на маленьком тарифе могут не поместиться в память.
+_reader = ThreadPoolExecutor(1, thread_name_prefix="reader")
+
+
+async def read_search(site: str, html: str) -> tuple[list[Listing], bool]:
+    """(объявления, сайт сам сказал, что ничего не нашлось)."""
+    def work() -> tuple[list[Listing], bool]:
+        found = parse_search(site, html)
+        return found, not found and says_empty(html)
+    return await asyncio.get_running_loop().run_in_executor(_reader, work)
+
+
+async def read_item(site: str, html: str, url: str) -> Listing | None:
+    return await asyncio.get_running_loop().run_in_executor(_reader, parse_item, site, html, url)

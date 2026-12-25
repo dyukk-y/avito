@@ -114,7 +114,7 @@ async def test_owner_hears_about_new_markup(db, bot, fake_session, fetcher, cfg)
     rt = Runtime(cfg)
     rt.owner_id = 1
     monitor = Monitor(bot, fetcher, cfg)
-    monitor.on_trouble = lambda site, what: tell_owner(bot, rt, site, what)
+    monitor.on_trouble = lambda site, what: tell_owner(monitor, rt, site, what)
     url = "https://www.avito.ru/moskva/telefony?q=iphone&s=104"
     s = await repo.create_search(1, "iPhone", url, 300)
     fetcher.pages[url] = search_page([card(str(i), "iPhone 13", None) for i in range(100, 110)])

@@ -131,9 +131,9 @@ async def examine(site: str, fetcher, name: str, url: str) -> SiteCheck:
         return c
     c.via, c.seconds = fetcher.last.get(site, ("", 0.0))
     c.pages["search"] = html
-    c.listings = sites.parse_search(site, html)
+    c.listings, empty = await sites.read_search(site, html)
     if not c.listings:
-        c.trouble = "" if sites.says_empty(html) else "blank"
+        c.trouble = "" if empty else "blank"
         return c
     if lost := lost_fields(c.listings, site):
         c.trouble, c.detail = "markup", ", ".join(lost)
@@ -148,7 +148,7 @@ async def examine(site: str, fetcher, name: str, url: str) -> SiteCheck:
             c.item_error = f"сайт не дал открыть ({str(exc) or type(exc).__name__})"
             break
         c.pages["item"] = page
-        c.item = sites.parse_item(site, page, l.url)
+        c.item = await sites.read_item(site, page, l.url)
         break
     return c
 

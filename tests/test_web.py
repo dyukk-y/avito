@@ -443,6 +443,15 @@ async def test_broken_request_is_not_500(web, fetcher):
     assert r.status == 413
 
 
+async def test_half_an_emoji_is_dropped(web):
+    """Поле с ограничением длины режет смайлик пополам."""
+    auth = {"Authorization": "tma " + init_data("42:TEST", 1)}
+    r = await web.client.post("/api/parse", data='{"text":"iphone 13 \\ud83d"}', headers=auth)
+    assert r.status == 200 and (await r.json())["draft"]["query"] == "iphone 13"
+    r = await web.client.post("/api/templates", data='{"text":"Торг будет? \\ud83d"}', headers=auth)
+    assert r.status == 200 and (await repo.list_templates(1))[-1].text == "Торг будет?"
+
+
 # ------------------------------------------------------------------ страница собрана целиком
 
 def test_page_asks_only_for_existing_routes():

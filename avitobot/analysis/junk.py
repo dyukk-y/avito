@@ -30,7 +30,7 @@ RULES: dict[str, Rule] = {r.key: r for r in [
     Rule("scam", "🕵️ Мошенники", "предоплата, увод в мессенджер, «я в другом городе», оплата по ссылке", _ALL,
          "признаки мошенничества"),
     Rule("noprice", "❓ Без цены / заглушка", "«цена не указана», 1 ₽, 123 ₽, 1 111 111 ₽", _ALL, "без цены / цена-заглушка"),
-    Rule("repost", "♻️ Перевыложенные", "то же объявление выложили заново (название, цена и место те же)", _ALL,
+    Rule("repost", "♻️ Перевыложенные", "то же объявление выложили заново (те же название, цена, место и продавец)", _ALL,
          "перевыложено"),
     Rule("dupe", "🔁 Повторы", "уже присылал в другом вашем отслеживании", _ALL, "уже присылал в другом поиске"),
     Rule("wanted", "🙋 «Куплю», услуги", "«куплю», «выкуп», «скупка», ремонт и услуги вместо продажи", _ALL,
@@ -268,9 +268,16 @@ class JunkContext:
     query: str = ""                       # текст запроса (Авито) или модель (Дром)
     is_auto: bool = False                 # отслеживание автомобилей на Авито
     median: int | None = None             # рыночная цена ТАКИХ ЖЕ объявлений (см. market.py)
-    seen_fp: set[str] = field(default_factory=set)       # отпечатки недавно виденных объявлений
+    seen: dict[str, list[tuple[str, str]]] = field(default_factory=dict)      # отпечаток → чьи такие объявления уже были
     elsewhere: set[str] = field(default_factory=set)     # ID, уже присланные в других отслеживаниях пользователя
     rent_ok: bool = False                 # отслеживание аренды («Квартиры → Снять»)
+
+    def remember(self, l: Listing) -> None:
+        self.seen.setdefault(fingerprint(l), []).append((l.seller_id, l.description))
+
+    def reposted(self, l: Listing) -> bool:
+        """Похожее уже было. Но «iPhone 13, 128 ГБ» за 45 000 продают десятки людей: смотрим, тот же ли это продавец."""
+        return any(_same_author(l, seller, text) for seller, text in self.seen.get(fingerprint(l), ()))
 
 
 def fingerprint(l: Listing) -> str:
@@ -279,6 +286,15 @@ def fingerprint(l: Listing) -> str:
     specs = re.sub(r"[^a-zа-я0-9]+", "", (l.specs or "").lower())[:60]
     addr = re.sub(r"[^a-zа-я0-9]+", "", (l.address or "").lower())[:40]
     return f"{l.site}|{title[:80]}|{l.price or 0}|{specs}|{addr}"[:250]
+
+
+def _same_author(l: Listing, seller: str, text: str) -> bool:
+    a, b = (re.sub(r"[^a-zа-я0-9]+", "", t.lower()) for t in (l.description, text))
+    size = min(len(a), len(b))                       # в карточке начало описания, на странице — всё: сравниваем общее начало
+    alike = a[:size] == b[:size]
+    if l.seller_id and seller:
+        return l.seller_id == seller or (alike and size >= 80)       # длинный текст слово в слово — второй профиль того же продавца
+    return alike or size < 20
 
 
 COMPANY_LABELS = ("компания", "магазин", "дилер", "автосалон", "агентство", "официальный дилер")
@@ -297,7 +313,7 @@ def junk_rule(l: Listing, rules: set[str], ctx: JunkContext) -> str:
 
     if "dupe" in rules and l.item_id in ctx.elsewhere:
         return "dupe"
-    if "repost" in rules and fingerprint(l) in ctx.seen_fp:
+    if "repost" in rules and ctx.reposted(l):
         return "repost"
     if "wanted" in rules and WANTED_RE.search(title) and not WANTED_RE.search(q):
         return "wanted"

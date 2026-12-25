@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import signal
 
@@ -18,7 +19,7 @@ from .bot.middlewares import AccessMiddleware
 from .config import Settings, settings
 from .db.session import close_db, init_db
 from .doctor import trouble_text
-from .monitor.service import Monitor
+from .monitor.service import Monitor, Note
 from .runtime import Runtime
 from .vault import Vault
 from .web.server import set_menu_button, start_web
@@ -95,11 +96,11 @@ async def _connect(bot: Bot):
             delay = min(delay * 2, 120)
 
 
-async def tell_owner(bot: Bot, rt: Runtime, site: str, what: str) -> None:
+async def tell_owner(monitor: Monitor, rt: Runtime, site: str, what: str) -> None:
     """Сайт, похоже, поменял страницу: говорит об этом владельцу и сразу даёт кнопку самопроверки."""
     if rt.home_chat:
         kb = InlineKeyboardMarkup(inline_keyboard=[[admin.button("🩺 Самопроверка", "doctor")]])
-        await bot.send_message(rt.home_chat, trouble_text(site, what), reply_markup=kb)
+        await monitor.tell(f"trouble:{site}", Note(rt.home_chat, trouble_text(site, what), kb))
 
 
 async def run(cfg: Settings = settings) -> None:
@@ -122,7 +123,7 @@ async def run(cfg: Settings = settings) -> None:
     rt.on_proxies_changed = fetcher.set_proxies
     rt.on_mode_changed = fetcher.set_mode
     monitor = Monitor(bot, fetcher, cfg)
-    monitor.on_trouble = lambda site, what: tell_owner(bot, rt, site, what)
+    monitor.on_trouble = lambda site, what: tell_owner(monitor, rt, site, what)
     vault = Vault(bot, rt, monitor)
     rt.on_owner = vault.owner_claimed
     dp = build_dispatcher(cfg, monitor, rt, vault)
@@ -154,6 +155,8 @@ async def run(cfg: Settings = settings) -> None:
     vault.start()
     web_runner = await start_web(monitor, rt)
     await set_menu_button(bot, cfg.app_url if web_runner else "")
+    gc.collect()
+    gc.freeze()                    # всё загруженное при старте живёт до конца: сборщику незачем каждый раз это обходить (а это до 0,3 с)
     try:
         await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot, handle_signals=False)

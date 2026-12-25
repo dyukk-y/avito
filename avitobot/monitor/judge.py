@@ -19,6 +19,7 @@ from .filters import parse_words, passes
 
 JUNK_MARK = "🧹"
 NO_WORDS = "нет нужных слов"
+MARKET_REASONS = ("не дешевле рынка", "не с чем сравнить цену", "оценка ниже")      # зависит и от чужих цен, не только от фильтров
 PRICE_REASONS = ("цена выше", "не дешевле рынка", "оценка ниже")      # отсев, который снимается снижением цены
 _RENT_PATH = ("sdam", "snyat", "posutochno", "arenda", "na_dlitelnyy_srok")
 
@@ -52,23 +53,45 @@ class Judge:
     sellers: set[str] = field(default_factory=set)
     samples: list[Sample] = field(default_factory=list)
     ctx: JunkContext = field(default_factory=JunkContext)
+    ids: list[str] = field(default_factory=list)   # объявления, о которых судим
+    changed: bool = False                          # настройки поменяли уже после начала проверки
 
     @classmethod
     async def build(cls, search: Search, user: User, settings: Settings, ids: list[str] | None = None) -> Judge:
         site = search.site or "avito"
-        prefs = site_prefs(user, site, settings)
-        exclude = parse_words(search.exclude_words)
-        exclude += [w for w in parse_words(prefs["stop"]) if w not in exclude]
         is_auto = search_is_auto(search)
-        ids = ids or []
         return cls(
-            search=search, user=user, prefs=prefs, rules=search_rules(search, user, settings),
-            include=parse_words(search.include_words), exclude=exclude, car=_json(search.car_filters), is_auto=is_auto,
+            **await cls._wishes(search, user, settings, ids or []), is_auto=is_auto, ids=ids or [],
             now=datetime.now(settings.tz).replace(tzinfo=None),
-            hidden=await repo.hidden_ids(user.id, ids), sellers={b.seller_id for b in await repo.blocked_sellers(user.id)},
             samples=await repo.market_samples(search.id),
             ctx=JunkContext(site=site, query=search_query(search), is_auto=is_auto,
                             rent_ok=any(x in (search.url or "").lower() for x in _RENT_PATH)))
+
+    @staticmethod
+    async def _wishes(search: Search, user: User, settings: Settings, ids: list[str]) -> dict:
+        """То, что человек может поменять в любую минуту."""
+        prefs = site_prefs(user, search.site or "avito", settings)
+        exclude = parse_words(search.exclude_words)
+        exclude += [w for w in parse_words(prefs["stop"]) if w not in exclude]
+        return dict(search=search, user=user, prefs=prefs, rules=search_rules(search, user, settings),
+                    include=parse_words(search.include_words), exclude=exclude, car=_json(search.car_filters),
+                    hidden=await repo.hidden_ids(user.id, ids), sellers={b.seller_id for b in await repo.blocked_sellers(user.id)})
+
+    def _filters(self) -> tuple:
+        s = self.search
+        return (self.prefs, self.rules, self.include, self.exclude, self.car, self.hidden, self.sellers,
+                s.min_price, s.max_price, s.below_market, s.min_score)
+
+    async def refresh(self, search: Search, user: User, settings: Settings) -> None:
+        """Проверка идёт минутами. Новое стоп-слово или скрытый продавец действуют сразу, а не со следующей."""
+        before = self._filters()
+        for name, value in (await self._wishes(search, user, settings, self.ids)).items():
+            setattr(self, name, value)
+        self.changed = self.changed or self._filters() != before
+
+    def again(self, l: Listing, v: Verdict) -> Verdict:
+        """Решение, принятое до того, как настройки поменяли, — заново."""
+        return self.judge(l, repeat=True) if v.ok and self.changed else v
 
     @property
     def defer_words(self) -> bool:

@@ -29,6 +29,7 @@ from ..analysis.scam import inspect
 from ..analysis.text import missing_info
 from ..avito import urls as av
 from ..avito.parser import BlockedError
+from ..avito.state import whole
 from ..bot import wizard_logic as W
 from ..bot.cards import title_words
 from ..bot.handlers.home import IDEAS
@@ -102,7 +103,18 @@ async def body(r: web.Request) -> dict:
         raise F.Bad("Не понял запрос") from None
     if not isinstance(data, dict):
         raise F.Bad("Не понял запрос")
-    return data
+    return _whole(data)
+
+
+def _whole(v):
+    """Поле обрезало текст посреди смайлика — и осталась половинка, которую не записать ни в базу, ни в ответ."""
+    if isinstance(v, str):
+        return whole(v)
+    if isinstance(v, list):
+        return [_whole(x) for x in v]
+    if isinstance(v, dict):
+        return {_whole(k): _whole(x) for k, x in v.items()}
+    return v
 
 
 def ts(dt: datetime | None) -> int | None:

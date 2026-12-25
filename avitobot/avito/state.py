@@ -18,7 +18,8 @@ _WINDOW = re.compile(r"__(?:initialData__|preloadedState__|staticRouterHydration
 _QUOTED = re.compile(r"'((?:[^'\\]|\\.)*)'", re.S)
 _ESCAPED = re.compile(r"\\.|\"", re.S)
 _DECODER = json.JSONDecoder(strict=False)
-_SCRIPT = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.S | re.I)
+_SCRIPT = re.compile(r"<script\b([^<>]*)>", re.I)
+_SCRIPT_END = re.compile(r"</script", re.I)
 _JSON_TYPE = re.compile(r"""type\s*=\s*["']?(?:mime/invalid|application/json)""", re.I)
 _FOREIGN = re.compile(r"similar|recommend|related|other|extra|banner|viewed|favou?rite|seller|shop", re.I)
 _SIZE = re.compile(r"(\d{2,4})x(\d{2,4})")
@@ -63,7 +64,13 @@ def blobs(html: str) -> Iterator[object]:
         if isinstance(data, (dict, list)):
             yield data
     for m in _SCRIPT.finditer(html):
-        if _JSON_TYPE.search(m.group(1)) and (data := _load(unescape(m.group(2))) or _load(m.group(2))) is not None:
+        if not _JSON_TYPE.search(m[1]):
+            continue
+        end = _SCRIPT_END.search(html, m.end())
+        if end is None:
+            return                                       # страница оборвалась на полуслове
+        text = html[m.end():end.start()]
+        if (data := _load(unescape(text)) or _load(text)) is not None:
             yield data
 
 
@@ -167,19 +174,24 @@ _MONTHS = ("янв января", "фев февраля", "мар марта", 
            "сен сентября", "окт октября", "ноя ноября", "дек декабря")
 
 
+def whole(text: str) -> str:
+    """Без половинок смайликов: текст обрезали посреди символа, а такое не записать в базу и не отправить."""
+    return text.encode("utf-8", "ignore").decode("utf-8")
+
+
 def _dict(x) -> dict:
     return x if isinstance(x, dict) else {}
 
 
 def _str(x) -> str:
-    return x.strip() if isinstance(x, str) else ""
+    return whole(x).strip() if isinstance(x, str) else ""
 
 
 def _int(x) -> int | None:
     return int(x) if isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x < 10**11 else None
 
 
-def _plain(html) -> str:
+def plain(html) -> str:
     return unescape(_TAG.sub("", _BREAK.sub("\n", _str(html))))
 
 
@@ -207,10 +219,11 @@ def _facts(buyer: dict, own: dict) -> dict:
     price, geo = _dict(own.get("formattedPrice")), _dict(own.get("geo"))
     who, rating, views = _dict(buyer.get("seller")), _dict(buyer.get("rating")), _dict(buyer.get("viewStat"))
     rows = _dict(buyer.get("paramsBlock")).get("items")
-    params = {_str(r.get("title")).rstrip(":"): _plain(r.get("description")).strip() for r in rows if isinstance(r, dict)
+    params = {_str(r.get("title")).rstrip(":"): plain(r.get("description")).strip() for r in rows if isinstance(r, dict)
               } if isinstance(rows, list) else {}
     company = who.get("isCompany") if isinstance(who.get("isCompany"), bool) else buyer.get("isCompany")
-    kind = _str(_dict(who.get("labels")).get("nominative")) or {True: "Компания", False: "Частное лицо"}.get(company, "")
+    kind = (_str(_dict(who.get("labels")).get("nominative"))
+            or ("Компания" if company is True else "Частное лицо" if company is False else ""))
     score = rating.get("scoreFloat")
     # закрыто ли: сайт говорит об этом прямо, гадать по словам на странице не нужно
     active, note = own.get("isActive"), buyer.get("closedItem")
@@ -222,7 +235,7 @@ def _facts(buyer: dict, own: dict) -> dict:
     return {
         "id": str(own["id"]), "title": _str(own["title"]),
         "price": None if price.get("isHasValue") is False else _int(own.get("price")) or _int(price.get("value")) or None,
-        "description": _plain(own.get("description")), "params": {k: v for k, v in params.items() if k and v},
+        "description": plain(own.get("description")), "params": {k: v for k, v in params.items() if k and v},
         "address": _str(own.get("address")) or _str(geo.get("address")) or _str(geo.get("formattedAddress")),
         "date_text": _str(own.get("sortFormatedDate")) or offer_date(own), "closed": closed, "reserved": reserved(own, buyer),
         "views": _int(views.get("totalViews")), "views_today": _int(views.get("todayViews")),

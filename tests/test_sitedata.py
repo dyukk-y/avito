@@ -71,6 +71,16 @@ def test_item_is_read_from_page_data(how):
     assert l.closed is False and l.reserved is None and l.is_full
 
 
+def test_odd_values_do_not_break_the_page():
+    """Сайт прислал не то, что обычно: читаем остальное."""
+    page = routed(buyer(own={"title": "iPhone 13 \ud83d", "price": "дорого", "imageUrls": {"a": 1}}, isCompany={"a": 1},
+                        seller={"name": ["x"], "isCompany": None, "labels": "нет"}, viewStat=[], rating={"scoreFloat": "пять"}))
+    l = parse_item_page(page, f"https://www.avito.ru/moskva/telefony/iphone_{N + 1}")
+    assert l.title == "iPhone 13" and l.seller == l.seller_type == l.seller_rating == "" and l.views is None
+    found = parse_search(page_of(offer(1, description="<p>Экран цел</p><p>Чек\ud83d</p>"), offer(2, description={"a": 1})))
+    assert [x.description for x in found] == ["Экран цел Чек", ""]
+
+
 def test_markup_wins_and_data_fills_the_gaps():
     page = ITEM_PAGE.replace("</body>", routed(buyer(own={"title": "Другое", "description": "Другое"})) + "</body>")
     l = parse_item_page(page.replace('data-marker="seller-info/score"', "x"), f"https://www.avito.ru/x/iphone_{N + 1}")
@@ -225,7 +235,10 @@ async def test_long_block_is_told_once_per_site(db, bot, fake_session, fetcher, 
     for _ in range(6):
         await check()
     assert not fake_session.texts()                                          # короткая блокировка — дело обычное
-    m._shut["avito"] = datetime.now() - timedelta(hours=3)
+    m._shut["avito"] = (datetime.now() - timedelta(hours=30), datetime.now() - timedelta(hours=9))
+    await check()
+    assert not fake_session.texts()                                          # всё это время никто не пробовал — отсчёт заново
+    m._shut["avito"] = (datetime.now() - timedelta(hours=3), datetime.now())
     for _ in range(3):
         await check()
         await m.check(await repo.get_search(second.id))
@@ -290,6 +303,22 @@ async def test_freed_and_cheaper_is_one_message(db, bot, fake_session, fetcher, 
     await check()
     sent = fake_session.sent("SendPhoto")
     assert len(sent) == 1 and "Бронь сняли" in sent[0]["caption"] and "38 000 ₽" in sent[0]["caption"]
+
+
+async def test_drop_during_reservation_is_told_when_free(db, bot, fake_session, fetcher, cfg):
+    """Прислали, потом забронировали и снизили цену: про чужую покупку молчим, а сорвётся — скажем."""
+    m, sid, check = await start(cfg, bot, fetcher)
+
+    async def look(busy, price):
+        fetcher.pages[URL] = page_of(offer(1, isReserved=busy, priceDetailed={"value": price, "hasValue": True}))
+        fake_session.clear()
+        await check()
+        return [d["caption"] for d in fake_session.sent("SendPhoto")]
+    assert "🆕" in (await look(False, 50000))[0]
+    assert await look(True, 50000) == [] and await look(True, 42000) == []
+    got = await look(False, 42000)
+    assert len(got) == 1 and "📉" in got[0] and "50 000" in got[0] and "42 000" in got[0]
+    assert await look(False, 42000) == [] and await look(True, 42000) == [] and await look(False, 42000) == []
 
 
 async def test_freed_at_night_waits_for_morning(db, bot, fake_session, fetcher, cfg, monkeypatch):

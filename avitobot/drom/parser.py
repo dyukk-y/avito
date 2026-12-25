@@ -18,11 +18,14 @@ from ..avito.parser import (
     parse_age,
     parse_price,
     photo_urls,
+    read_each,
     seller_id_from,
+    soup_of,
     text_without,
 )
 from .urls import extract_item_id, normalize_item_url
 
+_PRICE_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\s\d{3})+|\d{4,9})\s*₽")
 _HREF_RE = re.compile(r"drom\.ru/.*?/\d{6,12}\.html|^/.*?/\d{6,12}\.html")
 
 
@@ -58,15 +61,18 @@ def _card_link(card: Tag) -> str:
 def parse_search(html: str | None) -> list[Listing]:
     if not html:
         return []
-    soup = BeautifulSoup(html, "lxml")
+    with soup_of(html) as soup:
+        return _read_search(soup)
+
+
+def _read_search(soup: BeautifulSoup) -> list[Listing]:
     cards = soup.select('[data-ftid="bulls-list_bull"]')
     if not cards:  # запасной вариант: каждая ссылка на объявление с заголовком
         cards = [a for a in soup.find_all("a", href=_HREF_RE) if a.find(["h3", "span", "div"])]
     out: list[Listing] = []
     seen: set[str] = set()
-    for card in cards:
-        listing = _parse_card(card)
-        if listing and listing.item_id not in seen:
+    for listing in read_each(cards, _parse_card):
+        if listing.item_id not in seen:
             seen.add(listing.item_id)
             out.append(listing)
     return out
@@ -85,7 +91,7 @@ def _parse_card(card: Tag) -> Listing | None:
     price_tag = card.select_one('[data-ftid="bull_price"]')
     price = parse_price(_txt(price_tag)) if price_tag else None
     if price is None:
-        m = re.search(r"(\d[\d\s ]{3,})\s*₽", card.get_text(" ", strip=True))
+        m = _PRICE_RE.search(card.get_text(" ", strip=True))
         price = parse_price(m.group(1)) if m else None
     spec_items = [_txt(t) for t in card.select('[data-ftid="bull_description-item"]')]
     specs = ", ".join(s.strip(" ,") for s in spec_items if s.strip(" ,"))
@@ -108,8 +114,11 @@ def _parse_card(card: Tag) -> Listing | None:
 def parse_item_page(html: str | None, url: str = "") -> Listing | None:
     if not html:
         return None
-    soup = BeautifulSoup(html, "lxml")
+    with soup_of(html) as soup:
+        return _read_item(soup, url)
 
+
+def _read_item(soup: BeautifulSoup, url: str) -> Listing | None:
     def meta(prop: str) -> str:
         tag = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
         return str(tag.get("content", "")) if tag else ""
@@ -140,7 +149,7 @@ def parse_item_page(html: str | None, url: str = "") -> Listing | None:
         price_tag = soup.select_one('[data-ftid="component_price"]') or soup.select_one('[class*="price"]')
         price = parse_price(_txt(price_tag)) if price_tag else None
     if price is None:
-        m = re.search(r"(\d[\d\s ]{3,})\s*₽", soup.get_text(" ", strip=True))
+        m = _PRICE_RE.search(soup.get_text(" ", strip=True))
         price = parse_price(m.group(1)) if m else None
 
     params: dict[str, str] = {}

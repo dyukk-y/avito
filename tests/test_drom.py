@@ -1,3 +1,5 @@
+import pytest
+
 from avitobot import sites
 from avitobot.analysis.cars import car_facts, facts_line, passes_car_filters
 from avitobot.analysis.questions import build_questions
@@ -81,3 +83,15 @@ def test_car_filters():
     avito = Listing("1", "Kia Rio 1.6 AT, 2017, 120 000 км", "https://www.avito.ru/x_123", 1)
     f = car_facts(avito)
     assert (f.year, f.mileage, f.gearbox) == (2017, 120_000, "auto")
+
+
+@pytest.mark.parametrize(("text", "price"), [
+    ("Camry 2015 450 000 ₽", 450_000), ("Camry, 2015 2 450 000 ₽ торг", 2_450_000), ("Camry 1200000 ₽", 1_200_000), ("Camry 2015", None)])
+def test_price_without_price_tag(text, price):
+    """Разметка цены пропала: берём её из текста, а год к ней не приклеиваем."""
+    from bs4 import BeautifulSoup
+    page = BeautifulSoup(drom_page([drom_card("54123456", "Toyota Camry, 2015", 1, ["2.5 л"])]), "lxml")
+    page.select_one('[data-ftid="bull_price"]').decompose()
+    page.select_one('[data-ftid="bull_location"]').string = text
+    assert parse_search(str(page))[0].price == price
+    assert parse_item_page(f"<h1>Toyota Camry</h1><p>{text}</p>", "https://moscow.drom.ru/toyota/camry/54123456.html").price == price

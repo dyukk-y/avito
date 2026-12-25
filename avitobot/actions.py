@@ -16,7 +16,6 @@ from datetime import datetime, timedelta, timezone
 from . import prefs as P
 from . import sites
 from .analysis import junk as J
-from .analysis.junk import fingerprint
 from .analysis.price import PriceStats, compute_stats
 from .analysis.questions import build_questions
 from .analysis.text import analyze
@@ -391,17 +390,17 @@ async def estimate(d: dict, user: User, monitor: Monitor, limit: int = 6) -> Est
             raise
         d = W.add_fallback(d)
         html = await monitor.fetcher.get(W.build_url(d))
-    listings = sites.parse_search(site, html)
+    listings, empty = await sites.read_search(site, html)
     f = draft_fields(d)
     search = Search(id=0, user_id=user.id, site=site, kind="search", **f)
     judge = await Judge.build(search, user, monitor.settings, [l.item_id for l in listings])
     judge.learn_prices(listings)
-    out = Estimate(f["name"], f["url"], total=len(listings), empty=not listings and sites.says_empty(html))
+    out = Estimate(f["name"], f["url"], total=len(listings), empty=empty)
     good: list[tuple[Listing, Verdict]] = []
     clean: list[int] = []
     for l in listings:
         v = judge.judge(l, check_words=not judge.defer_words, check_age=False)
-        judge.ctx.seen_fp.add(fingerprint(l))
+        judge.ctx.remember(l)
         if l.price and not v.reason.startswith(JUNK_MARK):
             clean.append(l.price)
         if v.ok:

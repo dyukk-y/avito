@@ -281,6 +281,7 @@ class Fetcher:
         self.request_gap = request_gap
         self.cache_ttl = cache_ttl
         self._cache: dict[str, tuple[float, str]] = {}
+        self.cache_room = 30_000_000 if self.roomy else 6_000_000      # знаков: страница Авито — 1–2,5 млн, в памяти вдвое больше
         self._gap_locks = {site: asyncio.Lock() for site in SITES}
         self._last_request = {site: 0.0 for site in SITES}
         self._inflight: dict[str, asyncio.Task[str]] = {}
@@ -314,9 +315,9 @@ class Fetcher:
         """HTML страницы. Одинаковые ссылки от разных пользователей скачиваются один раз.
 
         patient — запрос может подождать: пока сайт просит паузу, не трогаем его, а сразу говорим, сколько осталось."""
-        now = time.monotonic()
+        self._forget_old()
         cached = self._cache.get(url)
-        if use_cache and cached and now - cached[0] < self.cache_ttl:
+        if use_cache and cached:
             self.stats["cache"] += 1
             return cached[1]
         task = self._inflight.get(url)
@@ -334,11 +335,18 @@ class Fetcher:
             html = await self._get_uncached(url)
         finally:
             self._inflight.pop(url, None)
+        self._forget_old()
+        self._cache.pop(url, None)                        # свежая страница — в конец очереди
         self._cache[url] = (time.monotonic(), html)
-        if len(self._cache) > 300:
-            for key, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:100]:
-                self._cache.pop(key, None)
+        while len(self._cache) > 1 and sum(len(page) for _, page in self._cache.values()) > self.cache_room:
+            self._cache.pop(next(iter(self._cache)))
         return html
+
+    def _forget_old(self) -> None:
+        """Страница нужна меньше минуты. Не выбрасывать их — значит за час съесть всю память."""
+        border = time.monotonic() - self.cache_ttl
+        for url in [u for u, (at, _) in self._cache.items() if at <= border]:
+            del self._cache[url]
 
     async def _get_uncached(self, url: str) -> str:
         site = site_key(url)

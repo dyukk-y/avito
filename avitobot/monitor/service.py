@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
@@ -32,9 +33,11 @@ from ..deals import ACTIVE, stage_label
 from ..doctor import Watch
 from ..prefs import dump_rules, search_query, search_rules
 from ..shelf import Shelf
-from .judge import JUNK_MARK, NO_WORDS, PRICE_REASONS, Judge, Verdict, merge_full
+from .judge import JUNK_MARK, MARKET_REASONS, NO_WORDS, PRICE_REASONS, Judge, Verdict, merge_full
 
 log = logging.getLogger(__name__)
+Still = Callable[[], Awaitable[bool]]
+Queued = tuple[Pending, Item, Search, Judge, Verdict]
 
 MAX_CARDS_PER_CHECK = 10   # больше — пришлём сводкой, чтобы не заспамить
 MAX_PAGES = 3              # если новых столько, что первая страница новая целиком, — смотрим следующие
@@ -56,6 +59,15 @@ def in_quiet(hour: int, start: int | None, end: int | None) -> bool:
     if start < end:
         return start <= hour < end
     return hour >= start or hour < end
+
+
+@dataclass
+class Note:
+    user_id: int
+    text: str
+    kb: InlineKeyboardMarkup | None = None
+    silent: bool = False
+    urgent: bool = False                 # ответ на то, что человек сделал только что: тихие часы не помеха
 
 
 @dataclass
@@ -92,8 +104,9 @@ class Monitor:
         self.shelf = Shelf(settings)
         self.watch = Watch()
         self._advised: dict[int, date] = {}
-        self._shut: dict[str, datetime] = {}               # площадка → с какого времени не пускает
+        self._shut: dict[str, tuple[datetime, datetime]] = {}      # площадка → с какого времени не пускает и когда пробовали
         self._shut_told: dict[str, set[int]] = {}          # площадка → кому об этом уже сказали
+        self._notes: dict[str, Note] = {}                  # что бот хочет сказать о своей работе, когда будет можно
         self.on_trouble = None               # колбэк (площадка, что не так): сайт, похоже, поменял страницу
 
     # ------------------------------------------------------------ жизненный цикл
@@ -156,7 +169,7 @@ class Monitor:
 
     async def _minute_jobs(self) -> None:
         """Раз в минуту: отложенные уведомления, сводка дня, избранное. Сбой одного не мешает остальным."""
-        for job in (self.send_reminders, self.flush_pending, self.send_digests, self.send_advice):
+        for job in (self.send_reminders, self.tell_waiting, self.flush_pending, self.send_digests, self.send_advice):
             try:
                 await job()
             except Exception:
@@ -214,7 +227,9 @@ class Monitor:
         site = search.site or "avito"
         try:
             html = await self.fetcher.get(search.url, use_cache=not manual, patient=not manual)
-            listings = sites.parse_search(site, html)
+            size = len(html)
+            listings, empty = await sites.read_search(site, html)
+            del html                                     # страница весит мегабайты, а проверка может идти минуты
         except Exception as exc:
             failed: Exception | None = exc
         else:
@@ -235,13 +250,14 @@ class Monitor:
         if failed is not None:
             return await self._on_error(search, failed, now)
         await self._let_in(site)
+        self._notes.pop(f"fail:{search.id}", None)       # наладилось раньше, чем успел пожаловаться
 
         # пустая выдача бывает и на законных основаниях, но если сайт об этом не говорит — покажем в статусе
-        warning = "" if listings or sites.says_empty(html) else EMPTY_PAGE
+        warning = "" if listings or empty else EMPTY_PAGE
         if (trouble := self.watch.note(site, listings, blank=bool(warning))) and self.on_trouble:
             self._spawn(self.on_trouble(site, trouble))
         if warning:
-            log.info("Поиск %s: карточек не найдено (размер страницы %d)", search.id, len(html))
+            log.info("Поиск %s: карточек не найдено (размер страницы %d)", search.id, size)
         user = await repo.get_user(search.user_id)
         if user is None:
             return CheckResult(ok=False, error="нет пользователя")
@@ -259,14 +275,15 @@ class Monitor:
         judge = await Judge.build(search, user, self.settings, [l.item_id for l in listings])
         judge.learn_prices(fresh)
         if judge.rules:
-            judge.ctx.seen_fp = await repo.fp_seen(search.id, [fingerprint(l) for l in fresh])
+            judge.ctx.seen = await repo.fp_seen(search.id, [fingerprint(l) for l in fresh])
             judge.ctx.elsewhere = await repo.notified_elsewhere(user.id, [l.item_id for l in fresh], search.id)
 
         passed: list[tuple[Listing, Verdict]] = []
         rejected: list[tuple[Listing, Verdict]] = []
         for l in fresh:
+            await asyncio.sleep(0)
             v = judge.judge(l, check_words=not judge.defer_words)
-            judge.ctx.seen_fp.add(fingerprint(l))   # два одинаковых объявления в одной выдаче — второе считаем повтором
+            judge.ctx.remember(l)   # два одинаковых объявления в одной выдаче — второе считаем повтором
             (passed if v.ok else rejected).append((l, v))
         await self._save_rejected(search, rejected, result)
 
@@ -275,11 +292,20 @@ class Monitor:
         in_quiet_now = in_quiet(self.now_local().hour, user.quiet_from, user.quiet_to)
         overflow: list[Item] = []
         sent_or_queued = 0
+
+        async def still() -> bool:
+            """Отслеживание ещё нужно? Заодно судья узнаёт, что человек поменял за это время."""
+            cur, who = await self._still_wanted(search, url, manual), await repo.get_user(user.id)
+            if cur is None or who is None:
+                return False
+            await judge.refresh(cur, who, self.settings)
+            return True
         for listing, verdict in passed:
             listing, verdict = await self._deep_check(judge, listing, verdict, result)
-            if await self._still_wanted(search, url, manual) is None:
+            if not await still():
                 log.info("Поиск %s изменён во время проверки — остальное не отправляю", search.id)
                 break                              # не запомненное найдётся снова, когда отслеживание запустят
+            verdict = judge.again(listing, verdict)
             if verdict.ok and "dupe" in judge.rules and await repo.notified_elsewhere(user.id, [listing.item_id], search.id):
                 # пока открывали объявление, его уже прислало соседнее отслеживание
                 verdict = Verdict(reason=f"{JUNK_MARK} {RULES['dupe'].reason}", rule="dupe")
@@ -305,8 +331,8 @@ class Monitor:
                 for item in overflow:
                     await repo.add_pending(user.id, item.id, "new")
 
-        freed = await self._freed(judge, listings, known, result, in_quiet_now)
-        await self._price_drops(judge, [l for l in listings if l.item_id not in freed], known, result, in_quiet_now)
+        freed = await self._freed(judge, listings, known, result, in_quiet_now, still)
+        await self._price_drops(judge, [l for l in listings if l.item_id not in freed], known, result, in_quiet_now, still)
         await repo.touch_items(search.id, [l.item_id for l in listings])      # одна отметка времени на всю выдачу
         junk = sum(n for r, n in result.skipped.items() if r.startswith(JUNK_MARK))
         await repo.finish_check(search.id, url, found=sent_or_queued, junk=junk,
@@ -344,8 +370,9 @@ class Monitor:
         judge.learn_prices(fresh)
         good, junk, busy = [], [], []
         for l in fresh:
+            await asyncio.sleep(0)                       # разбор полусотни объявлений не должен задерживать ответы на кнопки
             v = judge.judge(l, check_words=False, check_age=False)
-            judge.ctx.seen_fp.add(fingerprint(l))
+            judge.ctx.remember(l)
             (junk if v.reason.startswith(JUNK_MARK) else busy if v.reason == repo.RESERVED else good).append((l, v))
         await repo.add_items(search.id, [l for l, _ in good], notified=False)
         await self._save_rejected(search, junk + busy, result)
@@ -366,7 +393,8 @@ class Monitor:
                          "возможно, сайт показал проверку. Бот попробует снова и сам запомнит выдачу, когда она откроется.")
             if note:
                 text += f"\n\n{note}"
-            await self._send_text(search.user_id, text)
+            waited = search.initialized or bool(search.error_streak)      # человек давно занят другим — или ночь
+            await self.tell(f"first:{search.id}", Note(search.user_id, text, urgent=not waited))
         return result
 
     async def _remember_market(self, search_id: int) -> None:
@@ -389,7 +417,7 @@ class Monitor:
                 break
             try:
                 html = await self.fetcher.get(sites.page_url(search.site or "avito", search.url, page), use_cache=False, patient=True)
-                extra = sites.parse_search(search.site or "avito", html)
+                extra, _ = await sites.read_search(search.site or "avito", html)
             except Exception as exc:
                 log.info("Поиск %s: страница %d не открылась (%s)", search.id, page, exc)
                 break
@@ -445,7 +473,7 @@ class Monitor:
     # ------------------------------------------------------------ бронь сняли
 
     async def _freed(self, judge: Judge, listings: list[Listing], known: dict[str, Item], result: CheckResult,
-                     in_quiet_now: bool) -> set[str]:
+                     in_quiet_now: bool, still: Still) -> set[str]:
         """🔓 Подходило, но было забронировано, а теперь снова продаётся: для человека это новое объявление."""
         done: set[str] = set()
         for l in listings:
@@ -453,11 +481,14 @@ class Monitor:
             if old is None or old.skip_reason != repo.RESERVED or l.reserved is not False:
                 continue
             done.add(l.item_id)
+            if not await still():
+                break
             v, shown = judge.recheck(old, l), l
             if v.ok and not old.is_full:
                 shown, v = await self._deep_check(judge, l, v, result)
-                if await repo.get_item(old.id) is None:
-                    break                                # отслеживание удалили
+                if not await still():
+                    break                                # отслеживание удалили, изменили или остановили
+                v = judge.again(shown, v)
                 if shown.is_full:
                     await repo.save_full_item(old.id, shown)
             await repo.update_item(old.id, skip_reason=v.reason[:80], notified=v.ok, price=l.price, base_price=l.price)
@@ -473,15 +504,27 @@ class Monitor:
     # ------------------------------------------------------------ снижение цены
 
     async def _price_drops(self, judge: Judge, listings: list[Listing], known: dict[str, Item], result: CheckResult,
-                           in_quiet_now: bool) -> None:
+                           in_quiet_now: bool, still: Still) -> None:
         """Считаем от последней цены, о которой знает пользователь: пять раз по −2% — это тоже −10%."""
         drop_min = int(judge.prefs["drop"]) / 100
         s = judge.search
-        changed = [l for l in listings if (old := known.get(l.item_id)) and l.price is not None and l.price != old.price]
+        changed = []
+        for l in listings:
+            old = known.get(l.item_id)
+            if old is None or l.price is None:
+                continue
+            # подешевело, пока было забронировано: тогда промолчали, а теперь его снова можно купить
+            missed = bool(l.reserved is False and drop_min > 0 and not old.skip_reason and old.base_price
+                          and (old.base_price - l.price) / old.base_price >= drop_min)
+            if l.price != old.price or missed:
+                changed.append(l)
         favs = await repo.favorites_among(judge.user.id, [l.item_id for l in changed])
         for l in changed:
+            if not await still():
+                return                                   # запустят снова — цену сравним с той же, прежней
             old = known[l.item_id]
-            await repo.add_price_point(l.item_id, l.price)
+            if l.price != old.price:
+                await repo.add_price_point(l.item_id, l.price)
             fav = favs.get(l.item_id)
             if fav and fav.stage in ACTIVE and fav.price and l.price < fav.price and not in_quiet_now:
                 await self._favorite_drop(judge.user, fav, l.price)      # ⭐ важнее обычного «подешевело» — и второй раз не пишем
@@ -500,8 +543,9 @@ class Monitor:
                 shown = l
                 if v.ok and not old.is_full:             # раньше не открывали — самое время прочитать целиком
                     shown, v = await self._deep_check(judge, l, v, result)
-                    if await repo.get_item(old.id) is None:
-                        return                           # отслеживание удалили
+                    if not await still():
+                        return
+                    v = judge.again(shown, v)
                     if shown.is_full:
                         await repo.save_full_item(old.id, shown)
                 if v.ok:
@@ -553,8 +597,9 @@ class Monitor:
             return await self._on_error(search, exc, now, streak=seen)
         await repo.update_search(search.id, is_active=False, last_error=str(exc), last_check_at=now)
         if not quiet:
-            await self._send_text(search.user_id, f"⛔ Отслеживание «{_esc(search.name)}» остановлено: {_esc(str(exc))}. "
-                                                  "Проверьте параметры в разделе «🔎 Мои отслеживания».")
+            await self.tell(f"fail:{search.id}", Note(
+                search.user_id, f"⛔ Отслеживание «{_esc(search.name)}» остановлено: {_esc(str(exc))}. "
+                                "Проверьте параметры в разделе «🔎 Мои отслеживания».", urgent=not search.initialized))
         return CheckResult(ok=False, error=str(exc))
 
     async def _on_rest(self, search: Search, exc: RestingError, now: datetime) -> CheckResult:
@@ -566,9 +611,13 @@ class Monitor:
 
     async def _shut_out(self, site: str, user_id: int) -> None:
         """Сайт не пускает уже давно. Говорим один раз на площадку, а не про каждое отслеживание."""
-        since = self._shut.setdefault(site, datetime.now())
+        now = datetime.now()
+        since, last = self._shut.get(site, (now, now))
+        if now - last > timedelta(hours=3):              # с прошлой неудачи никто не пробовал (отслеживания стояли на паузе)
+            since = now
+        self._shut[site] = (since, now)
         told = self._shut_told.setdefault(site, set())
-        if datetime.now() - since < SHUT_OUT or user_id in told:
+        if now - since < SHUT_OUT or user_id in told:
             return
         told.add(user_id)
         name = sites.NAMES[site]
@@ -577,12 +626,36 @@ class Monitor:
                 "и напишу, когда откроется.\n\n"
                 "Если это повторяется, проверяйте реже или добавьте мобильный либо резидентский прокси России: "
                 "<code>/admin</code> → «🌐 Прокси».")
-        await self._send_text(user_id, text, silent=True)
+        if self._notes.pop(f"open:{site}:{user_id}", None) is None:       # ещё не успел сказать, что открылось, — и говорить не о чем
+            await self.tell(f"shut:{site}:{user_id}", Note(user_id, text, silent=True))
 
     async def _let_in(self, site: str) -> None:
         self._shut.pop(site, None)
         for user_id in self._shut_told.pop(site, ()):
-            await self._send_text(user_id, f"✅ <b>{sites.NAMES[site]} снова открывается</b>, отслеживания работают.", silent=True)
+            if self._notes.pop(f"shut:{site}:{user_id}", None) is None:   # открылось раньше, чем человек узнал о проблеме
+                text = f"✅ <b>{sites.NAMES[site]} снова открывается</b>, отслеживания работают."
+                await self.tell(f"open:{site}:{user_id}", Note(user_id, text, silent=True))
+
+    async def tell(self, key: str, note: Note) -> None:
+        """Сообщение о работе самого бота. Ночью и без связи подождёт; key — чтобы отменить его, если всё наладится."""
+        self._notes[key] = note
+        await self.tell_waiting()
+
+    async def tell_waiting(self) -> None:
+        for key, note in list(self._notes.items()):
+            user = await repo.get_user(note.user_id)
+            if user and not note.urgent and in_quiet(self.now_local().hour, user.quiet_from, user.quiet_to):
+                continue
+            if self._notes.pop(key, None) is None or user is None:
+                continue
+            try:
+                await self._send_text(note.user_id, note.text, note.kb, silent=note.silent)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Сообщение пользователю %s не доставлено (%s) — повторю позже", note.user_id, exc)
+                self._notes.setdefault(key, note)
+                return
 
     async def _on_error(self, search: Search, exc: Exception, now: datetime,
                         streak: int | None = None) -> CheckResult:
@@ -596,11 +669,11 @@ class Monitor:
                                  last_check_at=now, next_check_at=now + timedelta(seconds=int(delay)))
         log.warning("Поиск %s: ошибка #%d — %s; следующая попытка через %d c", search.id, streak, reason, delay)
         if streak in (5, 20) and not isinstance(exc, BlockedError):          # про блокировку — отдельное сообщение, одно на сайт
-            await self._send_text(search.user_id,
-                                  f"⚠️ Поиск «{_esc(search.name)}» не удаётся проверить уже {streak} раз подряд.\n"
-                                  f"Причина: {_esc(reason)}\n\n"
-                                  "Продолжу попытки сам. Если так и будет, нажмите <code>/admin</code> → «🩺 Самопроверка»: "
-                                  "она скажет, в чём дело.")
+            await self.tell(f"fail:{search.id}", Note(
+                search.user_id, f"⚠️ Поиск «{_esc(search.name)}» не удаётся проверить уже {streak} раз подряд.\n"
+                                f"Причина: {_esc(reason)}\n\n"
+                                "Продолжу попытки сам. Если так и будет, нажмите <code>/admin</code> → «🩺 Самопроверка»: "
+                                "она скажет, в чём дело."))
         return CheckResult(ok=False, error=reason)
 
     # ------------------------------------------------------------ отправка
@@ -706,33 +779,53 @@ class Monitor:
                 continue
             rows = await repo.list_pending(user_id)
             try:
+                rows = await self._still_good(user, rows)
                 if len(rows) <= 5:
                     await self._flush_cards(user, rows)
                 elif rows:
                     await self._send_text(user_id, self._night_summary(rows))
-                    await repo.delete_pending([p.id for p, _, _ in rows])
+                    await repo.delete_pending([r[0].id for r in rows])
             except Exception as exc:
                 log.warning("Очередь пользователя %s не доставлена (%s) — повторю позже", user_id, exc)
                 if self.tg_down:
                     return                               # остальным сейчас тоже не дойдёт
 
-    async def _flush_cards(self, user: User, rows: list[tuple[Pending, Item, Search]]) -> None:
+    async def _still_good(self, user: User, rows: list[tuple[Pending, Item, Search]]) -> list[Queued]:
+        """Пока уведомления ждали, объявление могли скрыть, фильтры — поменять, а цена могла сходить вниз и вернуться.
+        Что уже не подходит, не присылаем. Об одном объявлении — одно сообщение: цена в нём и так нынешняя."""
         judges: dict[int, Judge] = {}
+        out, gone, seen = [], [], set()
         for p, item, search in rows:
+            back = p.kind == "price" and p.old_price and item.price and item.price >= p.old_price
+            if item.id in seen or back:
+                gone.append(p.id)
+                continue
+            seen.add(item.id)
             if search.id not in judges:
                 judges[search.id] = await Judge.build(search, user, self.settings, [i.item_id for _, i, _ in rows])
             judge = judges[search.id]
-            if item.item_id not in judge.hidden:         # скрыли, пока ждало в очереди
-                listing = repo.item_to_listing(item)
-                v = judge.look(listing)
-                await self._deliver(user, item, listing, search, v, kind=p.kind, old_price=p.old_price,
-                                    mute=judge.muted(listing, v), queued=True)
+            v = judge.recheck(item)
+            if v.ok or v.reason.startswith(MARKET_REASONS) or v.rule == "cheap":      # рынок за ночь сдвинулся — не повод молчать
+                out.append((p, item, search, judge, v))
+                continue
+            gone.append(p.id)
+            if not item.skip_reason and item.item_id not in judge.hidden:
+                await repo.update_item(item.id, skip_reason=v.reason[:80], notified=False)
+        if gone:
+            await repo.delete_pending(gone)
+        return out
+
+    async def _flush_cards(self, user: User, rows: list[Queued]) -> None:
+        for p, item, search, judge, v in rows:
+            listing = repo.item_to_listing(item)
+            await self._deliver(user, item, listing, search, v, kind=p.kind, old_price=p.old_price,
+                                mute=judge.muted(listing, v), queued=True)
             await repo.delete_pending([p.id])
 
     @staticmethod
-    def _night_summary(rows: list[tuple[Pending, Item, Search]]) -> str:
+    def _night_summary(rows: list[Queued]) -> str:
         lines = [f"🌙 <b>Пока вы отдыхали</b> — {len(rows)} уведомлений:"]
-        for p, item, search in rows[:60]:
+        for p, item, search, *_ in rows[:60]:
             mark = {"price": "📉", "free": "🔓"}.get(p.kind, "🆕")
             lines.append(f"{mark} <a href=\"{_esc(item.url)}\">{_esc(item.title[:55])}</a> — {money(item.price)}"
                          f" <i>({_esc(search.name[:25])})</i>")
@@ -910,7 +1003,7 @@ class Monitor:
 
     async def load_full(self, url: str, patient: bool = False) -> Listing | None:
         html = await self.fetcher.get(url, patient=patient)
-        return sites.parse_item(sites.site_of(url) or "avito", html, url)
+        return await sites.read_item(sites.site_of(url) or "avito", html, url)
 
 
 def _esc(text: str) -> str:

@@ -1,6 +1,8 @@
 """🧹 Фильтр шлака и отдельные настройки для Авито и Дрома."""
 import json
 
+import pytest
+
 from avitobot import prefs as P
 from avitobot.analysis import junk as J
 from avitobot.avito.parser import Listing
@@ -76,9 +78,27 @@ def test_repost_and_dupe_context():
     b = L("iPhone 13 128", 40000, item_id="2", address="Москва, м. Сокол")
     assert J.fingerprint(a) == J.fingerprint(b)
     assert J.fingerprint(a) != J.fingerprint(L("iPhone 13 128", 41000, item_id="2", address="Москва, м. Сокол"))
-    ctx = J.JunkContext(seen_fp={J.fingerprint(a)}, elsewhere={"9"})
+    ctx = J.JunkContext(elsewhere={"9"})
+    ctx.remember(a)
     assert J.junk_reason(b, {"repost"}, ctx) == "перевыложено"
     assert J.junk_reason(L("x", item_id="9"), {"dupe"}, ctx) == "уже присылал в другом поиске"
+
+
+LONG = "Продаю свой телефон, покупал в магазине, чек и коробка на месте, стекло с первого дня, аккумулятор держит весь день."
+
+
+@pytest.mark.parametrize(("was", "now", "same"), [
+    (("u:a", "Продаю свой"), ("u:a", "Срочно, уезжаю"), True),              # тот же продавец
+    (("u:a", "Продаю свой"), ("u:b", "Продаю свой"), False),                # другой человек, цена и название совпали
+    (("u:a", LONG), ("u:b", LONG[:100] + "…"), True),                       # второй профиль: длинный текст слово в слово
+    (("", "Продаю свой, всё работает, коробка"), ("u:b", "Состояние нового, пользовалась жена"), False),
+    (("", LONG), ("u:b", LONG), True),
+    (("", ""), ("", ""), True)])                                            # Дром: ни продавца, ни описания в карточке нет
+def test_same_title_and_price_is_not_yet_a_repost(was, now, same):
+    ctx = J.JunkContext()
+    ctx.remember(L("iPhone 13, 128 ГБ", 45000, was[1], item_id="1", address="Москва", seller_id=was[0]))
+    got = J.junk_reason(L("iPhone 13, 128 ГБ", 45000, now[1], item_id="2", address="Москва", seller_id=now[0]), {"repost"}, ctx)
+    assert got == ("перевыложено" if same else "")
 
 
 def test_levels_and_rules_for():

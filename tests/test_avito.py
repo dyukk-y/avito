@@ -98,3 +98,9 @@ def test_parse_age():
     assert parse_age("Вчера в 14:00", now) == timedelta(days=1)
     assert parse_age("12 ноября", now) == timedelta(days=26, hours=12)
     assert parse_age("непонятно", now) is None
+
+
+def test_one_broken_card_does_not_hide_the_others():
+    broken = card("7", "iPhone 13 битый", 40000).replace("/moskva/telefony/iphone_7", "http://[::1/iphone_7")
+    found = parse_search(search_page([card("1", "iPhone 13", 40000), broken, card("2", "iPhone 13 синий", 41000)]))
+    assert [l.item_id for l in found] == ["1", "2"]
