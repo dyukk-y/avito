@@ -22,6 +22,13 @@ NO_WORDS = "нет нужных слов"
 MARKET_REASONS = ("не дешевле рынка", "не с чем сравнить цену", "оценка ниже")      # зависит и от чужих цен, не только от фильтров
 PRICE_REASONS = ("цена выше", "не дешевле рынка", "оценка ниже")      # отсев, который снимается снижением цены
 _RENT_PATH = ("sdam", "snyat", "posutochno", "arenda", "na_dlitelnyy_srok")
+_HOME_PATH = ("/kvartiry", "/komnaty", "/doma_dachi_kottedzhi", "/kommercheskaya_nedvizhimost", "/garazhi_i_mashinomesta")
+
+
+def _for_rent(search: Search) -> bool:
+    """Ищут аренду: так сказано в ссылке или жильё нужно по цене, за которую его не купить."""
+    url = (search.url or "").lower()
+    return any(x in url for x in _RENT_PATH) or bool(any(x in url for x in _HOME_PATH) and search.max_price and search.max_price <= 300_000)
 
 
 @dataclass
@@ -65,7 +72,7 @@ class Judge:
             now=datetime.now(settings.tz).replace(tzinfo=None),
             samples=await repo.market_samples(search.id),
             ctx=JunkContext(site=site, query=search_query(search), is_auto=is_auto,
-                            rent_ok=any(x in (search.url or "").lower() for x in _RENT_PATH)))
+                            rent_ok=_for_rent(search)))
 
     @staticmethod
     async def _wishes(search: Search, user: User, settings: Settings, ids: list[str]) -> dict:

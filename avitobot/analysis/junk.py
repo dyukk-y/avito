@@ -230,6 +230,24 @@ def is_accessory(title: str, query: str) -> bool:
     return first < 0 or m.start() < first
 
 
+_HOME_RE = re.compile(r"\b(?:квартир|апартамент|комнат|дом\b|дач[аи]\b|коттедж|таунхаус|гараж|участок)[^\n]*\d\s*(?:м²|м2|сот)", re.I)
+
+
+def is_home(title: str) -> bool:
+    """Жильё: названия Авито пишет сам — «2-к. квартира, 58 м², 5/9 эт.», «Дом 120 м² на участке 6 сот.»."""
+    return bool(_HOME_RE.search(title or ""))
+
+
+def subject(l: Listing) -> str:
+    """Где искать слова запроса: в названии и параметрах, а у жилья ещё в адресе и описании — район в название не попадает."""
+    text = f"{l.title} {l.specs}"
+    if not is_home(l.title):
+        return text
+    if "апартамент" in l.title.lower():
+        text += " квартира"
+    return text + " " + re.sub(r"\d", " ", f"{l.address} {l.description}")
+
+
 def relevance_miss(title: str, tokens: list[str]) -> list[str]:
     """Каких слов запроса нет в названии."""
     return missing_tokens(title, tokens)
@@ -335,9 +353,9 @@ def junk_rule(l: Listing, rules: set[str], ctx: JunkContext) -> str:
     if not car:
         if "locked" in rules and not LOCKED_RE.search(q) and affirmed(LOCKED_RE, blob):
             return "locked"
-        if "broken" in rules and not BROKEN_RE.search(q) and affirmed(BROKEN_RE, blob):
+        if "broken" in rules and not is_home(title) and not BROKEN_RE.search(q) and affirmed(BROKEN_RE, blob):
             return "broken"
-    if "relevance" in rules and q and off_topic(f"{title} {l.specs}", q):
+    if "relevance" in rules and q and off_topic(subject(l), q):
         return "relevance"
     if "variant" in rules and q and other_variant(title, q):
         return "variant"

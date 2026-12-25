@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+from ..avito.urls import MORE_CITIES
 from ..money import short_money
 
 DROM_HOST_RE = re.compile(r"(^|\.)drom\.ru$", re.I)
@@ -50,6 +51,7 @@ MORE_REGIONS: dict[str, int] = {
     "Абакан": 19, "Братск": 38, "Ангарск": 38, "Новороссийск": 23, "Сочи": 23, "Таганрог": 61, "Волжский": 34,
     "Тольятти": 63, "Махачкала": 5, "Симферополь": 82, "Севастополь": 92,
 }
+MORE_REGIONS |= {name: code for code, names in MORE_CITIES.items() for name in names.split(", ")}
 REGION_BY_CODE = {**{code: name for name, code in reversed(MORE_REGIONS.items())}, **{code: name for name, code in REGIONS}}
 
 _TRANSLIT = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",

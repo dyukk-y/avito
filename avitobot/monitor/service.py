@@ -19,7 +19,7 @@ from aiogram.exceptions import (
 from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 
 from .. import sites
-from ..analysis.junk import RULES, fingerprint, query_tokens, relevance_miss
+from ..analysis.junk import RULES, fingerprint, query_tokens, relevance_miss, subject
 from ..analysis.market import Market
 from ..analysis.price import compute_stats
 from ..analysis.score import Score
@@ -570,7 +570,7 @@ class Monitor:
         tokens = query_tokens(search_query(search))
         if "relevance" not in rules or not tokens or len(listings) < 5:
             return ""
-        misses = sum(1 for l in listings if relevance_miss(f"{l.title} {l.specs}", tokens))
+        misses = sum(1 for l in listings if relevance_miss(subject(l), tokens))
         if misses / len(listings) <= 0.6:
             return ""
         await repo.update_search(search.id, junk=dump_rules(rules - {"relevance"}, search.site or "avito"))

@@ -172,5 +172,12 @@ def find_model(text: str, brand: str = "") -> tuple[str, str, str, str] | None:
     return None
 
 
+def bare_model(word: str) -> tuple[str, str, str, str] | None:
+    """Модель без марки по слову, у которого есть и другие значения: «нива», «веста». Решает тот, кто видит всю фразу."""
+    forms = {word, word[:-1] + "а"} if word.endswith("у") else {word}
+    return next(((b, slug, name, word) for alias, b, slug, name in _TABLE
+                 if alias in forms and alias in _AMBIGUOUS and alias != "пикап"), None)
+
+
 def popular(brand: str, n: int = 12) -> list[tuple[str, str]]:
     return [(name, slug) for name, slug, _ in MODELS.get(brand, [])[:n]]

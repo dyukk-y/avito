@@ -273,3 +273,15 @@ async def test_relevance_guard_turns_rule_off_for_odd_queries(db, bot, fake_sess
     fetcher.pages[URL] = search_page([card(str(i), f"iPhone 13 {i}", 30000 + i) for i in range(10, 16)])
     res = await monitor2.check(await repo.get_search(sid2))
     assert not res.notes and (await repo.get_search(sid2)).junk == ""
+
+
+def test_homes_are_judged_by_their_own_rules():
+    """Название жилья пишет сам Авито: район только в адресе, а «требует ремонта» — не поломка."""
+    def why(query, title, address="", description="Рядом метро.", price=6_000_000):
+        l = Listing("1", title, "https://www.avito.ru/moskva/kvartiry/x_1", price, address=address, description=description, image_url="x")
+        return J.junk_reason(l, J.preset("avito", "strict"), J.JunkContext(query=query))
+    flat = "2-к. квартира, 58 м², 5/9 эт."
+    assert not why("2-к. квартира", flat) and not why("2-к. квартира жулебино", flat, "Москва, р-н Жулебино, ул. Миля, 1")
+    assert not why("1-к. квартира", "1-к. апартаменты, 38 м², 5/9 эт.") and not why("2-к. квартира", flat, description="Требует ремонта.")
+    assert why("1-к. квартира", flat, "Москва, 1-я улица, 1", "1-й подъезд") and why("2-к. квартира жулебино", flat, "Москва, Арбат")
+    assert why("iphone 13", "iPhone 13", description="Требует ремонта, разбит экран.", price=20_000)
